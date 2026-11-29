@@ -80,14 +80,14 @@ It covers the whole process: inventory, validation, import, enable, SMTP connect
 ## Quick start
 
 1. Download `ExchangeCertTool.ps1` and copy it to an Exchange server.
-2. If Windows blocked the download, unblock the file: `Unblock-File .\ExchangeCertTool.ps1`
+2. Unblock the downloaded file: `Unblock-File .\ExchangeCertTool.ps1`. Files downloaded with a browser are marked as coming from the internet, and with the usual `RemoteSigned` policy PowerShell refuses to run them (*"…is not digitally signed. You cannot run this script on the current system."*). See [Things to know](#things-to-know) if that error stays.
 3. Open **Windows PowerShell as administrator** and run:
 
    ```powershell
    powershell.exe -STA -ExecutionPolicy Bypass -File .\ExchangeCertTool.ps1
    ```
 
-   The tool loads the Exchange Management Shell by itself. You can also start it from an existing EMS window.
+   Start it this way, not with `.\ExchangeCertTool.ps1`. `-ExecutionPolicy Bypass` applies to this run only and doesn't change the server's policy. The tool loads the Exchange Management Shell by itself, and it can also be started from an existing EMS window the same way.
 
 ## Step-by-step
 
@@ -429,7 +429,7 @@ Checks are read-only. Buttons ending in `...` change something: they ask first a
 **Create daily report task...** registers *ExchangeCertTool certificate report*. It runs as you (the password goes to Task Scheduler only) and runs `-Report`, which e-mails the result. With *E-mail only when something expires soon or is wrong*, a day where everything is OK sends nothing. The report also mentions a newer tool version. Exit codes: 0 OK, 1 warning or critical, 2 the report failed.
 
 ```powershell
-powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\\ExchangeCertTool.ps1 -Report -WarnDays 30 -ReportEndpoints lb.contoso.com,edge01.contoso.com:25 -ReportOnlyProblems -NotifyTo admin@contoso.com
+powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\ExchangeCertTool.ps1 -Report -WarnDays 30 -ReportEndpoints lb.contoso.com,edge01.contoso.com:25 -ReportOnlyProblems -NotifyTo admin@contoso.com
 ```
 
 ### Exchange URLs (namespace)
@@ -451,7 +451,7 @@ They're compared with the names on the certificate: the validated new one, other
 Outlook Anywhere keeps its `*ClientsRequireSsl` and authentication settings.
 
 - **Before changing anything**, the tool shows how the names resolve from the server. Internal clients need **split DNS** for the namespace.
-- **Rollback:** every change is logged, and `logs\\Rollback-URLs_<timestamp>.ps1` holds the commands that restore the old values.
+- **Rollback:** every change is logged, and `logs\Rollback-URLs_<timestamp>.ps1` holds the commands that restore the old values.
 
 ### Server security
 
@@ -467,7 +467,7 @@ Outlook Anywhere keeps its `*ClientsRequireSsl` and authentication settings.
 | Outlook Anywhere `SSLOffloading` with Extended Protection on | **FAIL**, because Outlook can't connect |
 | Load balancer endpoints (from the report and tab 4) with Extended Protection on | Serve a different certificate than Exchange: **FAIL** |
 
-**Run Health Checker...** downloads Microsoft's [HealthChecker.ps1](https://microsoft.github.io/CSS-Exchange/Diagnostics/HealthChecker/) and runs it only if its Microsoft signature is valid. It runs in a new Exchange Management Shell window for the selected servers and opens its HTML report from `logs\\HealthChecker_<timestamp>`.
+**Run Health Checker...** downloads Microsoft's [HealthChecker.ps1](https://microsoft.github.io/CSS-Exchange/Diagnostics/HealthChecker/) and runs it only if its Microsoft signature is valid. It runs in a new Exchange Management Shell window for the selected servers and opens its HTML report from `logs\HealthChecker_<timestamp>`.
 
 ### Kerberos for the load-balanced namespace (ASA)
 
@@ -497,7 +497,7 @@ Outlook Anywhere keeps its `*ClientsRequireSsl` and authentication settings.
 
 Publishing for an MX that has no TLSA yet needs the checkbox and active DNSSEC on the zone. Without Cloudflare, publish the record that the check shows at your DNS host.
 
-**Create MTA-STS / TLS-RPT files** writes, under `logs\\MtaSts_<timestamp>`:
+**Create MTA-STS / TLS-RPT files** writes, under `logs\MtaSts_<timestamp>`:
 - a policy per domain, in mode `testing` (or `enforce` if ticked), with the domain's MX hosts. Exchange Online Protection MX hosts are written as `*.mail.protection.outlook.com`;
 - `README-DNS.txt` with the `_mta-sts` and `_smtp._tls` TXT records and the hosting steps.
 
@@ -537,6 +537,14 @@ The previous version is kept as `ExchangeCertTool.ps1.v<old version>.bak` next t
 The SHA-256 file comes from the same release. It proves that the download is complete and unchanged, not who published it. If you need that, sign the script with your own code-signing certificate: from then on, only updates signed by the same signer are accepted.
 
 ## Things to know
+
+- **"ExchangeCertTool.ps1 is not digitally signed. You cannot run this script on the current system."**
+  1. Run `Unblock-File .\ExchangeCertTool.ps1`, then start the tool with `powershell.exe -STA -ExecutionPolicy Bypass -File .\ExchangeCertTool.ps1`.
+  2. If the error stays, run `Get-ExecutionPolicy -List`. When **MachinePolicy** or **UserPolicy** is `AllSigned`, a Group Policy requires signed scripts, and neither `Unblock-File` nor `-ExecutionPolicy Bypass` can override it. Sign the script with a code-signing certificate your servers trust (`Set-AuthenticodeSignature`), or ask for a policy exception.
+
+     With a signed copy, the [updater](#updates) accepts only updates signed by the same signer, so sign each new version before you roll it out.
+
+  Don't set the machine policy to `Unrestricted`. Updates installed by the tool itself, and the scheduled tasks, aren't affected: they aren't marked as downloaded, and they run with `-ExecutionPolicy Bypass`.
 
 - **Port 443 still serves the old certificate after enabling.** Check the HTTPS binding on *Default Web Site* in IIS Manager. If the binding is correct, click **Rolling restart...** on tab 4 during a quiet period (or run `iisreset /noforce` on each server).
 - **Port 25 still shows the old or self-signed certificate.** Run tab 3, Step C, which pins the new certificate on *Default Frontend*. If tab 4 still shows the old certificate a few minutes after Step C, restart the *Microsoft Exchange Frontend Transport* service during a quiet period.
