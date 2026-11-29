@@ -439,7 +439,11 @@ powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\ExchangeCertTool.
 - the Autodiscover SCP;
 - the Outlook Anywhere host names.
 
-They're compared with the names on the certificate: the validated new one, otherwise the one on IIS. **Fix URLs...** sets the ones that aren't on the certificate to the **namespace** (default: the first name on the certificate) and the **Autodiscover** name. It handles each value as follows:
+They're compared with the names on the certificate: the validated new one, otherwise the one on IIS. **Fix URLs...** sets the ones that aren't on the certificate to the **namespace** and the **Autodiscover** name. When the boxes are empty, the tool suggests them:
+1. the host the URLs already use, if it's on the certificate;
+2. otherwise `mail.<domain>` (`autodiscover.<domain>` for Autodiscover) when the certificate covers it.
+
+It never suggests the bare mail domain (usually your website) unless the certificate has nothing else, and it warns if you enter it. It handles each value as follows:
 
 | Value | What happens |
 |---|---|

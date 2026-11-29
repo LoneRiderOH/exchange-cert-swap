@@ -137,7 +137,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not $LogDirectory) { $LogDirectory = Join-Path $PSScriptRoot 'logs' }
 $script:ToolPath = $PSCommandPath   # the scheduled renewal task runs this file
-$script:ToolVersion = '1.0.1'       # must match the GitHub release tag (vX.Y.Z); the updater checks it
+$script:ToolVersion = '1.0.2'       # must match the GitHub release tag (vX.Y.Z); the updater checks it
 $script:UpdateRepo = 'LoneRiderOH/exchange-cert-swap'
 
 if ($PSVersionTable.PSEdition -eq 'Core') {
@@ -4023,16 +4023,58 @@ function Invoke-UrlChange {
     }
 }
 
+# Accepted (mail) domains - a namespace equal to one of them is the bare domain, usually the website.
+function Get-AcceptedDomainNames { try { @(Get-AcceptedDomain -ErrorAction Stop | ForEach-Object { "$($_.DomainName)".ToLowerInvariant() } | Where-Object { $_ -notmatch '\*' }) } catch { @() } }
+
+# Suggested namespace and Autodiscover name: the names the servers already use (if on the certificate),
+# otherwise mail.<domain> / autodiscover.<domain> when the certificate covers them. Never the bare mail domain
+# unless the certificate has nothing else.
+function Get-NamespaceSuggestion {
+    param([string[]]$CertNames, [string[]]$Servers)
+    $domains = @(Get-AcceptedDomainNames)
+    $ok = { param($h) $h -and -not (Test-InternalHostName $h) -and (Test-HostCovered -HostName $h -CertNames $CertNames) }
+    $score = @{}; $scp = @{}
+    foreach ($s in $Servers) {
+        foreach ($o in $script:UrlObjects) {
+            try {
+                foreach ($v in @(& $o.Get -Server $s -ADPropertiesOnly -ErrorAction Stop)) {
+                    foreach ($k in @(@('ExternalUrl', 2), @('InternalUrl', 1))) {
+                        $h = ''; try { $h = ([uri]"$($v.($k[0]))").Host.ToLowerInvariant() } catch { }
+                        if ((& $ok $h) -and $h -notlike 'autodiscover.*') { $score[$h] = [int]$score[$h] + $k[1] }
+                    }
+                }
+            }
+            catch { }
+        }
+        try { $h = ([uri]"$((Get-ClientAccessService -Identity $s -ErrorAction Stop).AutoDiscoverServiceInternalUri)").Host.ToLowerInvariant(); if (& $ok $h) { $scp[$h] = [int]$scp[$h] + 1 } } catch { }
+    }
+    # domain part of a host: drop the first label unless the host is an accepted domain itself
+    $domainOf = { param($h) if ($domains -contains $h -or ($h -split '\.').Count -le 2) { $h } else { $h.Substring($h.IndexOf('.') + 1) } }
+    $main = @($score.Keys | Sort-Object @{ e = { $domains -contains $_ } }, @{ e = { $score[$_] }; Descending = $true }, @{ e = { $_ } } | Select-Object -First 1)[0]
+    if (-not $main) {
+        $plain = @($CertNames | Where-Object { $_ -notmatch '^\*' -and $_ -notlike 'autodiscover.*' -and -not (Test-InternalHostName $_) })
+        $main = @($plain | Where-Object { $_ -like 'mail.*' -and $domains -notcontains $_ })[0]
+        if (-not $main) { $main = @($plain | Where-Object { $domains -notcontains $_ })[0] }
+        if (-not $main) {
+            $base = @(@($CertNames | Where-Object { $_ -match '^\*\.' } | ForEach-Object { $_.Substring(2) }) + @($plain)) | Where-Object { $_ } | Select-Object -First 1
+            if ($base -and (& $ok "mail.$base")) { $main = "mail.$base" } else { $main = @($plain)[0] }
+        }
+    }
+    $ad = @($scp.Keys | Where-Object { $_ -like 'autodiscover.*' } | Sort-Object @{ e = { $scp[$_] }; Descending = $true })[0]
+    if (-not $ad -and $main) { $cand = 'autodiscover.' + (& $domainOf $main); if (& $ok $cand) { $ad = $cand } }
+    if (-not $ad) { $ad = @($CertNames | Where-Object { $_ -like 'autodiscover.*' })[0] }
+    if (-not $ad) { $ad = $main }
+    [pscustomobject]@{ Name = "$main"; Autodiscover = "$ad" }
+}
+
 function Get-UrlOptions {
     $certNames = @(Get-NamespaceCertNames)
     if (-not $certNames) { throw 'No certificate names: validate the new certificate on tab 2, or make sure a CA certificate is bound to IIS.' }
-    if (-not $script:ui.UrlNameBox.Text.Trim()) {
-        $plain = @($certNames | Where-Object { $_ -notmatch '^\*' -and $_ -notlike 'autodiscover.*' })
-        if ($plain) { $script:ui.UrlNameBox.Text = $plain[0] }
-    }
-    if (-not $script:ui.UrlAutodiscoverBox.Text.Trim()) {
-        $ad = @($certNames | Where-Object { $_ -like 'autodiscover.*' })
-        $script:ui.UrlAutodiscoverBox.Text = $(if ($ad) { $ad[0] } else { $script:ui.UrlNameBox.Text.Trim() })
+    if (-not $script:ui.UrlNameBox.Text.Trim() -or -not $script:ui.UrlAutodiscoverBox.Text.Trim()) {
+        $sug = Get-NamespaceSuggestion -CertNames $certNames -Servers @(Get-SelectedServers)
+        if (-not $script:ui.UrlNameBox.Text.Trim()) { $script:ui.UrlNameBox.Text = $sug.Name }
+        if (-not $script:ui.UrlAutodiscoverBox.Text.Trim()) { $script:ui.UrlAutodiscoverBox.Text = $sug.Autodiscover }
+        Write-Log "Suggested namespace $($sug.Name), Autodiscover $($sug.Autodiscover) (from the URLs in use and the certificate names). Change them on tab 6 if they are not right."
     }
     $name = $script:ui.UrlNameBox.Text.Trim().ToLowerInvariant(); $adName = $script:ui.UrlAutodiscoverBox.Text.Trim().ToLowerInvariant()
     if (-not $name) { throw 'Enter the namespace (for example mail.contoso.com).' }
@@ -4040,7 +4082,12 @@ function Get-UrlOptions {
         if ($n -notmatch '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$') { throw "'$n' is not a host name." }
         if (-not (Test-HostCovered -HostName $n -CertNames $certNames)) { throw "'$n' is not on the certificate ($($certNames -join ', ')). Clients would get certificate warnings." }
     }
-    [pscustomobject]@{ Name = $name; Autodiscover = $adName; CertNames = $certNames; FillEmpty = [bool]$script:ui.UrlFillEmptyCheck.IsChecked }
+    $domains = @(Get-AcceptedDomainNames)
+    $warn = @()
+    if ($domains -contains $name) { $warn += "The namespace $name is your mail domain itself, which usually points to your website, not to Exchange. Exchange normally uses a host such as mail.$name." }
+    if ($domains -contains $adName) { $warn += "Autodiscover $adName is the bare mail domain; Outlook expects autodiscover.$adName (and tries https://$adName/autodiscover first, which usually reaches the website)." }
+    foreach ($w in $warn) { Write-Log $w WARN }
+    [pscustomobject]@{ Name = $name; Autodiscover = $adName; CertNames = $certNames; FillEmpty = [bool]$script:ui.UrlFillEmptyCheck.IsChecked; Warnings = $warn }
 }
 
 function Write-UrlPlan {
@@ -4062,7 +4109,8 @@ function Invoke-UrlCheck {
     $msg = if ($todo) { "$($todo.Count) of $($plan.Count) URL settings are not on the certificate. ""Fix URLs"" would change them:`n`n" + (($todo | Select-Object -First 20 | ForEach-Object { "$($_.Server) $($_.Object) $($_.Setting): $(if ($_.Current) { $_.Current } else { '(empty)' })" }) -join "`n") + $(if ($todo.Count -gt 20) { "`n... (all in the log)" }) }
     else { "All $($plan.Count) URL settings use names on the certificate." }
     Write-Log $(if ($todo) { "$($todo.Count) URL setting(s) to fix." } else { 'All URLs use names on the certificate.' }) $(if ($todo) { 'WARN' } else { 'OK' })
-    Show-InfoBox "$msg`n`nNothing was changed." 'Exchange URLs' $(if ($todo) { 'Warning' } else { 'Information' })
+    if ($o.Warnings) { $msg = "WARNING:`n$($o.Warnings -join "`n")`n`n$msg" }
+    Show-InfoBox "$msg`n`nNothing was changed." 'Exchange URLs' $(if ($todo -or $o.Warnings) { 'Warning' } else { 'Information' })
 }
 
 function Invoke-UrlFix {
@@ -4077,7 +4125,7 @@ function Invoke-UrlFix {
         try { $ips = @(Resolve-DnsName -Name $n -Type A -ErrorAction Stop | Where-Object { $_.IPAddress } | ForEach-Object { $_.IPAddress }); $dns += "  $n -> $(if ($ips) { $ips -join ', ' } else { '(no A record)' })" }
         catch { $dns += "  $n -> DOES NOT RESOLVE from this server. Create an internal DNS record (split DNS) pointing to the load balancer or the servers before changing InternalUrl, or internal clients fail." }
     }
-    $msg = "Change $($todo.Count) URL setting(s) on $($servers -join ', ') to $($o.Name) (Autodiscover: $($o.Autodiscover))?`n`n" +
+    $msg = "$(if ($o.Warnings) { "WARNING:`n$($o.Warnings -join "`n")`n`n" })Change $($todo.Count) URL setting(s) on $($servers -join ', ') to $($o.Name) (Autodiscover: $($o.Autodiscover))?`n`n" +
     (($todo | Select-Object -First 15 | ForEach-Object { "$($_.Server) $($_.Object) $($_.Setting): $(if ($_.Current) { $_.Current } else { '(empty)' }) -> $($_.Target)" }) -join "`n") + $(if ($todo.Count -gt 15) { "`n... (all in the log)" }) +
     "`n`nDNS from this server:`n$($dns -join "`n")`n`nClients pick up the new URLs through Autodiscover (Outlook within hours). A rollback script with the old values is saved in the logs folder."
     if (Test-DryRun) { $msg += "`n`n(DRY RUN - nothing will be changed)" }
@@ -5441,7 +5489,7 @@ function Invoke-UnattendedRenewal {
                 <TextBlock TextWrapping="Wrap" Text="Sets InternalUrl/ExternalUrl of OWA, ECP, EWS, OAB, ActiveSync and MAPI, the Autodiscover SCP and the Outlook Anywhere host names to names on the certificate (selected servers). URLs already on the certificate stay as they are. Internal clients then need split DNS for this name."/>
                 <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
                   <TextBlock Text="Namespace:" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                  <TextBox x:Name="UrlNameBox" Width="220" ToolTip="Empty = the first name on the certificate"/>
+                  <TextBox x:Name="UrlNameBox" Width="220" ToolTip="Empty = suggested from the URLs already in use (if on the certificate), otherwise mail.&lt;domain&gt;. Not the bare mail domain - that is usually the website."/>
                   <TextBlock Text="Autodiscover:" VerticalAlignment="Center" Margin="12,0,6,0"/>
                   <TextBox x:Name="UrlAutodiscoverBox" Width="220"/>
                 </StackPanel>

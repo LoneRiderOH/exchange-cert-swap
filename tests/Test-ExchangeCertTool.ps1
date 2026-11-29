@@ -1064,6 +1064,20 @@ Assert-That 'Fix URLs: rollback script with the old values' ($rbt -match "Set-Ow
 $Calls.Clear(); $script:ui.UrlFillEmptyCheck.IsChecked = $true
 Invoke-UrlFix
 Assert-That 'Fix URLs with "fill empty external": MAPI ExternalUrl and OA external host set too' (@($Calls -like 'Set-MapiVirtualDirectory EX02*ext=https://mail.contoso.com/mapi').Count -eq 1 -and @($Calls -like 'Set-OutlookAnywhere EX02*ext=mail.contoso.com*auth=Negotiate').Count -eq 1)
+$sug = Get-NamespaceSuggestion -CertNames @('contoso.com', '*.contoso.com') -Servers @('EX01', 'EX02')
+Assert-That 'namespace suggestion: certificate with the bare domain first -> the host the URLs already use (mail.contoso.com), autodiscover.contoso.com from the SCP' ($sug.Name -eq 'mail.contoso.com' -and $sug.Autodiscover -eq 'autodiscover.contoso.com')
+$saveVd = $global:Vd; $global:Vd = @{}
+function global:Get-ClientAccessService { [CmdletBinding()] param($Identity) [pscustomobject]@{ AutoDiscoverServiceInternalUri = 'https://ex01.contoso.local/Autodiscover/Autodiscover.xml' } }
+$sug = Get-NamespaceSuggestion -CertNames @('contoso.com', '*.contoso.com') -Servers @('EX01', 'EX02')
+Assert-That 'namespace suggestion: no usable URLs, wildcard certificate -> mail.contoso.com / autodiscover.contoso.com, never the bare domain' ($sug.Name -eq 'mail.contoso.com' -and $sug.Autodiscover -eq 'autodiscover.contoso.com')
+$sug = Get-NamespaceSuggestion -CertNames @('contoso.com', 'webmail.contoso.com') -Servers @('EX01')
+Assert-That 'namespace suggestion: bare domain + another host -> the other host' ($sug.Name -eq 'webmail.contoso.com')
+$global:Vd = $saveVd
+function global:Get-ClientAccessService { [CmdletBinding()] param($Identity) [pscustomobject]@{ AutoDiscoverServiceInternalUri = 'https://autodiscover.contoso.com/Autodiscover/Autodiscover.xml' } }
+$script:State.Validated = $true; $script:State.NewNames = @('contoso.com', '*.contoso.com'); $script:ui.UrlNameBox.Text = 'contoso.com'; $script:ui.UrlAutodiscoverBox.Text = 'contoso.com'; $global:Shown = $null
+Invoke-UrlCheck
+Assert-That 'Check URLs with the bare mail domain as namespace and Autodiscover: warned in the dialog' ($global:Shown.Message -match '^WARNING:' -and $global:Shown.Message -match 'contoso\.com is your mail domain itself' -and $global:Shown.Message -match 'Outlook expects autodiscover\.contoso\.com')
+Reset-Validation
 $script:ui.UrlFillEmptyCheck.IsChecked = $false; $script:ui.UrlNameBox.Text = 'owa.fabrikam.com'; $Calls.Clear()
 $e = $null; try { Invoke-UrlFix } catch { $e = $_.Exception.Message }
 Assert-That 'Fix URLs: a name that is not on the certificate is refused' ($e -match "'owa\.fabrikam\.com' is not on the certificate" -and $Calls.Count -eq 0)
