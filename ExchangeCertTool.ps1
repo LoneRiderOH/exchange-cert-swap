@@ -1939,14 +1939,14 @@ function Get-HybridAppStatus {
         $st.Verdict = 'Shared'
         $st.Summary = 'Hybrid uses the legacy SHARED service principal (the evoSTS auth server has no ApplicationIdentifier). The dedicated Exchange hybrid app is not set up.'
         $st.Problems.Add($broken)
-        $st.Fixes.Add("Set up the dedicated app: on a Mailbox server with outbound access to Microsoft Graph, run Microsoft's ConfigureExchangeHybridApplication.ps1 -FullyConfigureExchangeHybridApplication and sign in as a Global Administrator or Application Administrator. It creates the app, uploads the Auth certificate and enables the feature. $($script:HybridAppDocUrl)")
+        $st.Fixes.Add("Click ""Set up dedicated hybrid app"" on tab 1, or by hand: on a Mailbox server with outbound access to Microsoft Graph, run Microsoft's ConfigureExchangeHybridApplication.ps1 -FullyConfigureExchangeHybridApplication and sign in as a Global Administrator or Application Administrator. It creates the app, uploads the Auth certificate and enables the feature. $($script:HybridAppDocUrl)")
         if ($st.OverrideEnabled) { $st.Info.Add('The setting override is already enabled, but it has no effect without an app ID on the auth server.') }
     }
     elseif ($st.OverrideEnabled -eq $false) {
         $st.Verdict = 'Incomplete'
         $st.Summary = "The dedicated hybrid app is configured (app ID $ids), but the feature is NOT enabled: the setting override ExchangeOnpremAsThirdPartyAppId is missing, so Exchange still uses the shared service principal."
         $st.Problems.Add($broken)
-        $st.Fixes.Add("In an elevated Exchange Management Shell (the HCW does not do this): $($script:HybridAppOverrideCmd)")
+        $st.Fixes.Add("Click ""Set up dedicated hybrid app"" on tab 1, or in an elevated Exchange Management Shell (the HCW does not do this): $($script:HybridAppOverrideCmd)")
     }
     elseif ($null -eq $st.OverrideEnabled) {
         $st.Verdict = 'Incomplete'
@@ -2049,6 +2049,166 @@ function Invoke-CheckHybridApp {
     $txt += "`n`nNothing was changed. Details are in the log."
     $ok = $st.Verdict -in 'Dedicated', 'NotHybrid' -and -not $st.Problems.Count
     Show-InfoBox $txt 'Hybrid app check' $(if ($ok) { 'Information' } else { 'Warning' })
+}
+
+# ---------------------------------------------------------------------------------------------
+# Set up the dedicated hybrid app - tab 1. What it does depends on Get-HybridAppStatus:
+#   Incomplete (app ID, no setting override: typical after the HCW) -> New-SettingOverride + refresh, done by the tool
+#   Shared (no app ID) -> Microsoft's script -FullyConfigureExchangeHybridApplication in a new EMS window
+#                         (only on a supported Exchange mailbox server, not Server Core, with HTTPS to Graph/Entra ID)
+#   Dedicated -> clean-up of the shared service principal (CVE-2025-53786), only after Test-OAuthConnectivity passed
+# ---------------------------------------------------------------------------------------------
+function Get-LocalServerName { $env:COMPUTERNAME }
+
+function Get-LocalExchangeBuild {
+    if (-not $env:ExchangeInstallPath) { return $null }
+    ConvertTo-ExchangeVersion ([Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $env:ExchangeInstallPath 'Bin\ExSetup.exe')).FileVersion)
+}
+
+function Test-ServerCore { "$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue).InstallationType)" -eq 'Server Core' }
+
+# Any HTTP answer (also 401/404) means the endpoint is reachable; uses the system proxy like Microsoft's script.
+function Test-HttpsReachable {
+    param([Parameter(Mandatory)][string]$Url)
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    try { $r = [Net.WebRequest]::Create($Url); $r.Timeout = 15000; $resp = $r.GetResponse(); $resp.Close(); $true }
+    catch [Net.WebException] { [bool]$_.Exception.Response }
+    catch { $false }
+}
+
+function Get-HybridAppUnreachable {
+    @('https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration', 'https://graph.microsoft.com/v1.0/') |
+        Where-Object { -not (Test-HttpsReachable -Url $_) } | ForEach-Object { ([uri]$_).Host }
+}
+
+function Get-RemoteRoutingDomain {
+    try { "$(@(Get-AcceptedDomain -ErrorAction Stop | Where-Object { "$($_.DomainName)" -like '*.mail.onmicrosoft.com' })[0].DomainName)" } catch { '' }
+}
+
+# Starts Microsoft's script in a new window; -Ems loads the Exchange Management Shell there first.
+function Start-HybridAppScriptWindow {
+    param([Parameter(Mandatory)][string]$Arguments, [string]$Title = 'ConfigureExchangeHybridApplication', [switch]$Ems)
+    $q = { param([string]$s) "'" + ($s -replace "'", "''") + "'" }
+    $script = Get-HybridAppScript
+    $lines = @("`$host.UI.RawUI.WindowTitle = $(& $q $Title)")
+    if ($Ems) {
+        if (-not $env:ExchangeInstallPath) { throw 'ExchangeInstallPath is not set: this is not an Exchange server, so the Exchange Management Shell cannot be loaded in the new window.' }
+        $re = Join-Path $env:ExchangeInstallPath 'bin\RemoteExchange.ps1'
+        $lines += ". $(& $q $re); Connect-ExchangeServer -auto -ClientApplication:ManagementShell"
+    }
+    $lines += "Set-Location $(& $q (Split-Path $script))"
+    $lines += "& $(& $q $script) $Arguments"
+    $lines += "Write-Host ''; Write-Host 'Finished. Check the output above (the debug log is next to the script), then close this window.' -ForegroundColor Cyan"
+    $body = $lines -join "`n"
+    Write-Log "Starting a new PowerShell window: $($body -replace "`n", ' ; ')" CMD
+    Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoProfile', '-NoExit', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body))) | Out-Null
+}
+
+function Enable-HybridAppOverride {
+    param([Parameter(Mandatory)]$Status)
+    $ids = ($Status.AuthServers | Where-Object { $_.AppId } | ForEach-Object { $_.AppId } | Select-Object -Unique) -join ', '
+    $servers = @($script:State.Servers.Keys | Sort-Object)
+    $create = 'New-SettingOverride -Name "EnableExchangeHybrid3PAppFeature" -Component "Global" -Section "ExchangeOnpremAsThirdPartyAppId" -Parameters @("Enabled=true") -Reason "Enable dedicated Exchange hybrid app feature"'
+    $refresh = 'Get-ExchangeDiagnosticInfo -Server <server> -Process Microsoft.Exchange.Directory.TopologyService -Component VariantConfiguration -Argument Refresh'
+    $undo = "Get-SettingOverride | Where-Object { `$_.ComponentName -eq 'Global' -and `$_.SectionName -eq 'ExchangeOnpremAsThirdPartyAppId' } | Remove-SettingOverride -Confirm:`$false"
+    $msg = "The dedicated hybrid app is configured (app ID $ids), but the feature is not enabled, so Exchange still uses the shared service principal.`n`nEnable it now? The tool runs:`n  $create`n  $refresh   (on $($servers -join ', '))`n`n" +
+    "Exchange picks it up within minutes, in large organizations up to 60 minutes; free/busy, MailTips and photos may be unavailable meanwhile. Then click ""Check hybrid app"".`n`nUndo: $undo"
+    if (Test-DryRun) { $msg += "`n`n(DRY RUN - nothing will be changed)" }
+    if (-not (Confirm-Action $msg 'Enable the dedicated hybrid app')) { Write-Log 'Cancelled.' WARN; return }
+    Invoke-Step $create {
+        New-SettingOverride -Name 'EnableExchangeHybrid3PAppFeature' -Component 'Global' -Section 'ExchangeOnpremAsThirdPartyAppId' -Parameters @('Enabled=true') -Reason 'Enable dedicated Exchange hybrid app feature (ExchangeCertTool)' -ErrorAction Stop | Out-Null
+    }
+    Write-Log "Rollback: $undo" CMD
+    foreach ($s in $servers) {
+        try {
+            Invoke-Step ($refresh -replace '<server>', $s) {
+                Get-ExchangeDiagnosticInfo -Server $s -Process Microsoft.Exchange.Directory.TopologyService -Component VariantConfiguration -Argument Refresh -ErrorAction Stop | Out-Null
+            }
+        }
+        catch { Write-Log "${s}: refresh failed ($($_.Exception.Message)); the server picks up the setting by itself within an hour." WARN }
+    }
+    if (-not (Test-DryRun)) { Write-Log 'Dedicated hybrid app enabled. In a few minutes click "Check hybrid app": the live test should show the app ID.' OK }
+}
+
+function Start-HybridAppFullSetup {
+    param([Parameter(Mandatory)]$Status)
+    $local = Get-LocalServerName
+    $blockers = New-Object System.Collections.Generic.List[string]
+    if (-not $script:State.Servers.ContainsKey($local)) { $blockers.Add("This machine ($local) is not an Exchange mailbox server. Microsoft's all-in-one setup must run on one.") }
+    else {
+        $v = $null; try { $v = Get-LocalExchangeBuild } catch { }
+        if (-not $v) { $blockers.Add("The Exchange build of $local could not be read (ExSetup.exe).") }
+        elseif (-not (Test-HybridAppBuild -Version $v)) { $blockers.Add("$local runs build $v, which does not support the dedicated app. Install the latest Hotfix Update (at least April 2025) or Exchange SE first.") }
+    }
+    if (Test-ServerCore) { $blockers.Add('This is Windows Server Core; the all-in-one setup does not support it.') }
+    $unreach = @(Get-HybridAppUnreachable)
+    if ($unreach) { $blockers.Add("No HTTPS connection from this server to $($unreach -join ' and ') (needed for the sign-in and to create the app).") }
+    $tenants = @($Status.AuthServers | Where-Object { -not $_.AppId })
+    $tenantNote = if ($tenants.Count -gt 1) { "`n`nThere are $($tenants.Count) tenants without an app ($(($tenants | ForEach-Object { $_.Realm }) -join ', ')): run the setup once per tenant and sign in with an account of that tenant each time." } else { '' }
+
+    if ($blockers) {
+        $tid = if ($tenants) { $tenants[0].Realm } else { '<tenantId>' }
+        $rrd = Get-RemoteRoutingDomain; if (-not $rrd) { $rrd = '<tenant>.mail.onmicrosoft.com' }
+        $split = "Split setup (Microsoft's ""Split execution configuration mode""):`n" +
+        "  1. On any machine with internet access: export the Auth certificate (public .cer, as ""Upload Auth certificate to Entra ID"" does), then run`n" +
+        "     .\ConfigureExchangeHybridApplication.ps1 -CreateApplication -UpdateCertificate -CertificateMethod File -CertificateInformation <auth.cer>`n" +
+        "     and note the app ID it prints.`n" +
+        "  2. In an elevated Exchange Management Shell on an updated mailbox server:`n" +
+        "     .\ConfigureExchangeHybridApplication.ps1 -ConfigureAuthServer -ConfigureTargetSharingEpr -EnableExchangeHybridApplicationOverride -CustomAppId <appId> -TenantId $tid -RemoteRoutingDomain $rrd"
+        Write-Log 'The all-in-one setup of the dedicated hybrid app cannot run here:' WARN
+        foreach ($b in $blockers) { Write-Log "  $b" WARN }
+        foreach ($l in ($split -split "`n")) { Write-Log $l }
+        Show-InfoBox ("The all-in-one setup cannot run here:`n- " + ($blockers -join "`n- ") + "`n`nRun it on an updated Exchange mailbox server with internet access, or:`n`n$split$tenantNote`n`n$($script:HybridAppDocUrl)") 'Set up dedicated hybrid app' 'Warning'
+        return
+    }
+    $args1 = '-FullyConfigureExchangeHybridApplication'
+    $msg = "Hybrid uses the shared service principal, so free/busy, MailTips and photos with Exchange Online do not work.`n`nSet up the dedicated Exchange hybrid app now? The tool downloads Microsoft's ConfigureExchangeHybridApplication.ps1 (runs only with a valid Microsoft signature) and runs it in a new Exchange Management Shell window:`n  .\ConfigureExchangeHybridApplication.ps1 $args1`n`n" +
+    "Sign in there as a Global Administrator or Application Administrator and answer its questions. Microsoft's script:`n" +
+    "- creates the app ExchangeServerApp-<organization GUID> in Entra ID (you become its owner)`n- adds the EWS permission full_access_as_app with tenant-wide admin consent (and asks about Graph permissions)`n" +
+    "- uploads the current and next Auth certificate`n- sets the app ID on the evoSTS auth server and creates the setting override`n- removes Auth certificates from the shared service principal`n`n" +
+    "Exchange picks it up within up to 60 minutes; free/busy may be briefly unavailable. Then click ""Check hybrid app"". For a non-Global cloud (GCC High, 21Vianet...) run the script yourself with -AzureEnvironment.$tenantNote"
+    if (Test-DryRun) { $msg += "`n`n(DRY RUN - nothing will be downloaded or run)" }
+    if (-not (Confirm-Action $msg 'Set up dedicated hybrid app')) { Write-Log 'Cancelled.' WARN; return }
+    if (Test-DryRun) { Write-Log "[DRY RUN] download and signature-check $($script:HybridAppScriptUrl); (new Exchange Management Shell window) .\ConfigureExchangeHybridApplication.ps1 $args1" CMD; return }
+    Start-HybridAppScriptWindow -Arguments $args1 -Title 'Set up the dedicated Exchange hybrid app' -Ems
+    Write-Log 'Sign in and answer the questions in the new window. When it has finished, wait a few minutes and click "Check hybrid app".' OK
+}
+
+function Start-SharedSpCleanup {
+    Write-Log 'The dedicated hybrid app is in use. Checking it before offering the clean-up of the shared service principal...'
+    $st = Get-HybridAppStatus -Full
+    Write-HybridAppStatus -Status $st
+    if ($st.Test -notlike 'PASSED*') {
+        Show-InfoBox "The dedicated app is configured, but the live test did not pass:`n  $(if ($st.Test) { $st.Test } else { 'Test-OAuthConnectivity is not available.' })`n`nThe tool only offers removing the certificates from the shared service principal after the dedicated app is proven to work. See ""Check hybrid app"" and the log." 'Set up dedicated hybrid app' 'Warning'
+        return
+    }
+    $old = @($st.Builds | Where-Object { $_.Supported -eq $false })
+    $args1 = '-ResetFirstPartyServicePrincipalKeyCredentials'
+    $msg = "The dedicated hybrid app works (live test passed). Nothing more needs to be set up.`n`nRecommended once (CVE-2025-53786): remove the Exchange Auth certificates that the Hybrid Configuration Wizard uploaded to the shared ""Office 365 Exchange Online"" service principal. Do it now? The tool runs Microsoft's script in a new window:`n  .\ConfigureExchangeHybridApplication.ps1 $args1`n`n" +
+    "It removes ALL certificates (keyCredentials) from that service principal. Sign in as a Global Administrator. Hybrid Modern Authentication is not affected. Rerunning the HCW with the OAuth option uploads the certificate there again; run the clean-up again then."
+    if ($old) { $msg += "`n`nNOTE: $(($old | ForEach-Object { $_.Server }) -join ', ') still run a build without dedicated-app support. Microsoft recommends the clean-up after all servers are updated." }
+    if (Test-DryRun) { $msg += "`n`n(DRY RUN - nothing will be downloaded or run)" }
+    if (-not (Confirm-Action $msg 'Clean up the shared service principal')) { Write-Log 'Cancelled. Nothing else to set up: the dedicated hybrid app is in use.' ; return }
+    if (Test-DryRun) { Write-Log "[DRY RUN] download and signature-check $($script:HybridAppScriptUrl); (new PowerShell window) .\ConfigureExchangeHybridApplication.ps1 $args1" CMD; return }
+    Start-HybridAppScriptWindow -Arguments $args1 -Title 'Clean up the shared service principal'
+    Write-Log 'Sign in as a Global Administrator in the new window and confirm the clean-up there.' OK
+}
+
+function Invoke-SetupHybridApp {
+    Assert-Exchange
+    $st = Get-HybridAppStatus
+    Write-Log "Set up dedicated hybrid app: $($st.Summary)"
+    $missingApp = @($st.AuthServers | Where-Object { -not $_.AppId })
+    switch ($st.Verdict) {
+        'Unknown' { throw "The hybrid configuration could not be read: $($st.Summary)" }
+        { $_ -in 'NotHybrid', 'NoOAuth' } { Show-InfoBox "$($st.Summary)`n`nThere is no hybrid app to set up." 'Set up dedicated hybrid app'; return }
+        'Dedicated' { Start-SharedSpCleanup; return }
+        default {
+            if ($st.Verdict -eq 'Shared' -or $missingApp) { Start-HybridAppFullSetup -Status $st; return }
+            if ($st.OverrideEnabled -eq $false) { Enable-HybridAppOverride -Status $st; return }
+            throw "Whether the feature is enabled could not be read (Get-SettingOverride). $($st.Fixes -join ' ')"
+        }
+    }
 }
 
 function Invoke-UploadAuthToEntra {
@@ -3976,8 +4136,10 @@ function Invoke-UnattendedRenewal {
                       ToolTip="Copies the Auth (OAuth) certificate to selected servers that miss it. When fewer than 60 days are left it creates a new one and schedules it (Exchange makes it current by itself in 49 hours); if it is expired, missing or has less than 3 days left, it replaces it immediately."/>
               <Button x:Name="AuthUploadButton" Content="Upload Auth certificate to Entra ID..." Margin="0,0,0,6"
                       ToolTip="Hybrid only: uploads the current (and next) Auth certificate to the dedicated Exchange hybrid app in Entra ID with Microsoft's ConfigureExchangeHybridApplication.ps1, in a new PowerShell window. Needed after the Auth certificate was renewed."/>
-              <Button x:Name="HybridAppCheckButton" Content="Check hybrid app (dedicated?)..." Margin="0"
+              <Button x:Name="HybridAppCheckButton" Content="Check hybrid app (dedicated?)..." Margin="0,0,0,6"
                       ToolTip="Read-only: shows whether hybrid uses the dedicated Exchange hybrid app or the legacy shared service principal. Checks Get-AuthServer, the ExchangeOnpremAsThirdPartyAppId setting override and each server's build, then runs Test-OAuthConnectivity. Changes nothing."/>
+              <Button x:Name="HybridAppSetupButton" Content="Set up dedicated hybrid app..." Margin="0"
+                      ToolTip="Does the next step the check found: enables the feature (setting override) when the app already exists, runs Microsoft's all-in-one setup in a new Exchange Management Shell window when there is no app yet, or offers the clean-up of the shared service principal when the dedicated app works. Asks before every change."/>
             </StackPanel>
             <ListBox x:Name="ServerList" SelectionMode="Multiple"/>
           </DockPanel>
@@ -4214,7 +4376,7 @@ function New-MainWindow {
 }
 
 $script:ActionButtons = 'ReloadServersButton', 'RefreshButton', 'BrowseButton', 'ValidateButton', 'LoadAcmeButton', 'UseInstalledButton', 'RefreshInstalledButton', 'ImportButton', 'EnableButton', 'ConnectorPreviewButton', 'ConnectorUpdateButton', 'VerifyButton', 'LoadOldButton', 'RemoveButton',
-'AuthRenewButton', 'CsrCreateButton', 'CsrCompleteButton', 'RollbackButton', 'EdgePackageButton', 'HaproxyPackageButton', 'AuthUploadButton', 'HybridAppCheckButton', 'ExoCheckButton', 'ExoUpdateButton', 'LeTaskCreateButton', 'LeTaskTestButton', 'RestartButton',
+'AuthRenewButton', 'CsrCreateButton', 'CsrCompleteButton', 'RollbackButton', 'EdgePackageButton', 'HaproxyPackageButton', 'AuthUploadButton', 'HybridAppCheckButton', 'HybridAppSetupButton', 'ExoCheckButton', 'ExoUpdateButton', 'LeTaskCreateButton', 'LeTaskTestButton', 'RestartButton',
 'LeInstallModuleButton', 'LeRecheckModuleButton', 'LeZeroSslEabButton', 'LeCfTestButton', 'LeFillCertButton', 'LeFillNamesButton', 'LePluginParamsButton', 'LeTestHttpButton', 'LeRequestButton', 'LeCheckDnsButton', 'LeContinueButton', 'LeCleanupButton'
 
 function Invoke-UiAction {
@@ -4272,6 +4434,7 @@ function Register-UiEvents {
     $ui.AuthRenewButton.Add_Click({ Invoke-UiAction 'Auth certificate' { Invoke-AuthCertificate } })
     $ui.AuthUploadButton.Add_Click({ Invoke-UiAction 'Upload Auth certificate' { Invoke-UploadAuthToEntra } })
     $ui.HybridAppCheckButton.Add_Click({ Invoke-UiAction 'Check hybrid app' { Invoke-CheckHybridApp } })
+    $ui.HybridAppSetupButton.Add_Click({ Invoke-UiAction 'Set up dedicated hybrid app' { Invoke-SetupHybridApp } })
     $ui.ExoCheckButton.Add_Click({ Invoke-UiAction 'Exchange Online connectors' { [void](Get-ExoConnectorPlanLive) } })
     $ui.ExoUpdateButton.Add_Click({ Invoke-UiAction 'Step D' { Invoke-UpdateExoConnectors } })
     $ui.LeTaskCreateButton.Add_Click({ Invoke-UiAction 'Renewal task' { New-RenewTask } })

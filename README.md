@@ -36,7 +36,7 @@ It covers the whole process: inventory, validation, import, enable, SMTP connect
 - **Import to multiple servers**: imports the **same PFX** on every selected server with `Import-ExchangeCertificate -FileData`, so the tool doesn't need to be run on each server.
 - **SMTP connectors and hybrid**: updates Send and Receive connectors and the hybrid configuration (`Set-HybridConfiguration`) whose `TlsCertificateName` points to the old certificate, such as the hybrid *Outbound to Office 365* and *Default Frontend* connectors set by the HCW. It can also pin the new certificate on the **Default Frontend** connector (port 25), so internet senders get the public certificate on STARTTLS instead of the self-signed one. It also aligns a hybrid configuration that points to a different certificate than the *Outbound to Office 365* connector. The connector FQDN is never changed, and rollback commands are logged.
 - **Hybrid without rerunning the wizard**: checks the Exchange Online hybrid connectors and fixes their certificate names only if the new certificate's names changed (Step D). It also uploads a renewed Auth certificate to the dedicated Exchange hybrid app in Entra ID. See [Hybrid (Exchange Online)](#hybrid-exchange-online).
-- **Dedicated hybrid app check** (read-only): shows whether hybrid uses the dedicated Exchange hybrid app or the legacy shared service principal, which no longer works for free/busy since 31 October 2025, and what to fix. See [Dedicated app or shared service principal?](#dedicated-app-or-shared-service-principal).
+- **Dedicated hybrid app check and setup**: shows whether hybrid uses the dedicated Exchange hybrid app or the legacy shared service principal, which no longer works for free/busy since 31 October 2025. A second button does the next step. See [Dedicated app or shared service principal?](#dedicated-app-or-shared-service-principal).
 - **Enable for IIS and SMTP** (and optionally **POP3/IMAP4**, with the POP/IMAP host name suggested from your settings): if `Enable-ExchangeCertificate -Force` replaces the **internal transport certificate**, the tool restores the previous one unless you choose otherwise.
 - **Rollback snapshots**: Steps B and C save the current configuration first, and one button restores it. See [Rollback](#rollback).
 - **Edge Transport**: creates a folder with the PFX and an install script for Edge servers. See [Edge Transport servers](#edge-transport-servers).
@@ -90,7 +90,7 @@ It covers the whole process: inventory, validation, import, enable, SMTP connect
 ## Step-by-step
 
 > Keep **Dry run** ticked for your first pass and read the log. Then untick it and repeat the steps that change things:
-> - tab 1: *Renew / copy Auth certificate*, *Upload Auth certificate to Entra ID*;
+> - tab 1: *Renew / copy Auth certificate*, *Upload Auth certificate to Entra ID*, *Set up dedicated hybrid app*;
 > - tab 1b: *Request certificate*, *Create renewal task*;
 > - tab 2: the CSR buttons;
 > - tab 3: Steps A to D, *Roll back*;
@@ -99,7 +99,7 @@ It covers the whole process: inventory, validation, import, enable, SMTP connect
 
 | Tab | What happens | Changes anything? |
 |---|---|---|
-| **1. Servers & inventory** | Select the mailbox servers to work on (all are selected by default). Review the current certificates. **Renew / copy Auth certificate** and **Upload Auth certificate to Entra ID** handle the OAuth certificate; see [Auth (OAuth) certificate](#auth-oauth-certificate). **Check hybrid app** shows whether hybrid uses the [dedicated app](#dedicated-app-or-shared-service-principal). | No (except the Auth buttons) |
+| **1. Servers & inventory** | Select the mailbox servers to work on (all are selected by default). Review the current certificates. **Renew / copy Auth certificate** and **Upload Auth certificate to Entra ID** handle the OAuth certificate; see [Auth (OAuth) certificate](#auth-oauth-certificate). **Check hybrid app** shows whether hybrid uses the [dedicated app](#dedicated-app-or-shared-service-principal), and **Set up dedicated hybrid app** sets it up. | No (except the Auth and *Set up* buttons) |
 | **1b. Free certificate (ACME)** *(optional)* | Request a free certificate instead of bringing a PFX. See [Free certificates](#free-certificates-acme) below. When it is issued, the PFX is loaded into tab 2 and validated automatically. At the bottom: **Create renewal task** and **Test the task**; see [Automatic renewal](#automatic-renewal--renew). | Yes (unless Dry run) |
 | **2. New certificate** | Browse to the PFX, enter its password and click **Validate**. Read the report. Missing host names, connectors that point to the old certificate and [mail flow problems](#mail-flow-checks) appear as warnings. If you don't have the PFX, there are other ways to pick the certificate; see [Certificate already issued or installed](#certificate-already-issued-or-installed) and [Commercial or internal CA (CSR)](#commercial-or-internal-ca-csr). | No (except the CSR buttons) |
 | **3. Import & enable** | **Step A**: import the PFX on all selected servers. **Step B**: enable it for IIS and SMTP, and for POP3/IMAP4 if you tick that option (see [POP3 and IMAP4](#pop3-and-imap4)). **Step C**: update the SMTP connectors and the hybrid configuration (see [SMTP connectors](#smtp-connectors-default-frontend)). **Step D** (hybrid, optional): the Exchange Online connectors (see [Hybrid](#hybrid-exchange-online)). The old certificate stays on the servers. Below the steps: [Roll back from snapshot](#rollback), [Create Edge Transport package](#edge-transport-servers) and [Create HAProxy package](#haproxy-tls-termination). | Yes |
@@ -214,12 +214,33 @@ Since **31 October 2025**, Exchange Online blocks EWS through the old shared ser
 
 | Result | Meaning | What to do (the tool shows it) |
 |---|---|---|
-| **Dedicated** | All good | After each Auth renewal, **Upload Auth certificate to Entra ID**. Once, remove the old certificates from the shared service principal (CVE-2025-53786): `ConfigureExchangeHybridApplication.ps1 -ResetFirstPartyServicePrincipalKeyCredentials`. |
-| **Incomplete** | App ID present, but no setting override (typical after the HCW), or not every tenant has an app | Run the `New-SettingOverride … ExchangeOnpremAsThirdPartyAppId …` command the tool shows, in EMS |
-| **Shared** | No app ID: the old shared service principal | `ConfigureExchangeHybridApplication.ps1 -FullyConfigureExchangeHybridApplication` on a mailbox server with access to Microsoft Graph |
+| **Dedicated** | All good | After each Auth renewal, **Upload Auth certificate to Entra ID**. Once, remove the old certificates from the shared service principal (CVE-2025-53786). |
+| **Incomplete** | App ID present, but no setting override (typical after the HCW), or not every tenant has an app | Enable the feature with the setting override |
+| **Shared** | No app ID: the old shared service principal | Create the app with Microsoft's script |
 | **No OAuth** / **Not hybrid** | No evoSTS auth server | Nothing to upload |
 
 Servers with a build that's too old, and a live test that fails or returns a token without the app ID, are listed as problems. A build that can't be read (no remoting) is reported as unknown, not as too old. The inventory on tab 1 also logs a one-line result, without the builds and the live test. Whether the shared service principal still holds old certificates can't be seen from on-premises.
+
+**Set up dedicated hybrid app...** (tab 1) runs the check again and does the next step. It asks before every change, and Dry run applies:
+
+| Check result | What the button does |
+|---|---|
+| **Incomplete**: the app exists but the feature isn't enabled | The tool runs Microsoft's commands itself: `New-SettingOverride -Name EnableExchangeHybrid3PAppFeature -Component Global -Section ExchangeOnpremAsThirdPartyAppId -Parameters Enabled=true`, then `Get-ExchangeDiagnosticInfo … -Argument Refresh` on each server. The undo command is logged. |
+| **Shared**: no app yet | Downloads Microsoft's [ConfigureExchangeHybridApplication.ps1](https://microsoft.github.io/CSS-Exchange/Hybrid/ConfigureExchangeHybridApplication/), checks its Microsoft signature, and runs `-FullyConfigureExchangeHybridApplication` in a new **Exchange Management Shell** window. Sign in there as a Global Administrator or Application Administrator and answer its questions. The script creates the app, grants the permission with admin consent, uploads the Auth certificate, sets the app ID and the setting override, and removes the certificates from the shared service principal. |
+| **Dedicated** | Nothing to set up. If the live test passes, it offers the clean-up of the shared service principal (`-ResetFirstPartyServicePrincipalKeyCredentials`, Global Administrator, new window). It doesn't offer the clean-up while the live test fails. |
+| **Not hybrid / no OAuth** | Nothing |
+
+Before the all-in-one setup, the tool checks that it can work here. It refuses, with a list of what's wrong, if:
+- this machine isn't an Exchange mailbox server;
+- this server's build doesn't support the dedicated app;
+- it's Server Core;
+- `login.microsoftonline.com` or `graph.microsoft.com` can't be reached over HTTPS.
+
+It then shows Microsoft's **split** setup instead (create the app on a machine with internet access, then configure Exchange), with your tenant ID and remote routing domain filled in.
+
+- **Several tenants:** run the setup once per tenant, signing in with an account of that tenant.
+- **A cloud other than the worldwide one** (GCC High, 21Vianet …): run the script yourself with `-AzureEnvironment`.
+- **Timing:** it can take up to 60 minutes until Exchange uses the app. Then click **Check hybrid app** again.
 
 **When to still run the HCW**: to set up hybrid, to change hybrid features, or if you prefer it. Its *Update Secure Mail Certificate for connectors* option does what Steps C and D do. A full HCW run can reset connector settings you have customised.
 
@@ -405,7 +426,7 @@ Without `-Live`, the run is a dry run: it stops before the ACME request (or, if 
 
 - **Rollback** needs the old certificate to be still installed. Snapshots from older versions of the tool don't record self-signed IIS certificates or empty POP/IMAP names, so those aren't restored from them.
 - **`-Renew` and the renewal task** are tested here against mocked Exchange and Task Scheduler cmdlets. On your server, **Test the task...** does one real dry run through Task Scheduler. Use it before relying on the task.
-- **Exchange Online** (Step D, Auth upload) needs an interactive sign-in, so unattended `-Renew` can't change anything there. Step D has been tested against mocked Exchange Online cmdlets only. The Auth upload is done by Microsoft's script, which the tool only starts.
+- **Exchange Online and Entra ID** (Step D, the Auth upload, the hybrid app setup) need an interactive sign-in, so unattended `-Renew` can't change anything there. Step D and the hybrid app check and setup have been tested against mocked cmdlets only. The Auth upload, creating the app and the clean-up are done by Microsoft's script, which the tool only starts.
 - **HAProxy** is handled through a package that you copy and run yourself; the tool doesn't connect to it. Other load balancers (F5, KEMP, NGINX) need the certificate installed by hand.
 - **Edge Transport, Exchange 2013 and older**: not managed directly (see above).
 
@@ -420,6 +441,7 @@ Without `-Live`, the run is a dry run: it stops before the ACME request (or, if 
 - the Auth certificate: scheduled and immediate rotation, a failed `Get-AuthConfig`, and the upload to Entra ID (public `.cer` export, the signature check, the new window; with mocks, not Microsoft's script);
 - Step D: which Exchange Online connectors match by name, which are changed or left alone, and rollback;
 - the hybrid app check: each result, the build table, a failed live test and an unreadable build, and that it changes nothing;
+- the hybrid app setup: the setting override and refresh, the all-in-one window (loads the EMS first), the refusals (not an Exchange server, old build, Server Core, no HTTPS) with the split-mode commands, and the clean-up only after a passed live test;
 - POP/IMAP restarts and the choice of the POP/IMAP host name;
 - the renewal task: the registered command, user and password handling, and the test run (with Task Scheduler mocked);
 - the follow-up after Exchange switches to the scheduled Auth certificate;

@@ -713,6 +713,75 @@ function Confirm-Action { param($Message, $Title) $global:AskedTitle = $Title; $
 $global:Evo[0].ApplicationIdentifier = $appId; $mark = (& $logText).Length
 Update-Inventory
 Assert-That 'inventory: one-line hybrid app result' ((& $logText).Substring($mark) -match 'Hybrid app: Hybrid uses the DEDICATED Exchange hybrid app')
+
+# ---------------------------------------------------------------------------------------------
+# Set up the dedicated hybrid app (Microsoft's script and Exchange are mocked)
+# ---------------------------------------------------------------------------------------------
+$origGetScript = ${function:Get-HybridAppScript}
+function Get-HybridAppScript { Join-Path $tmp 'hybridapp\ConfigureExchangeHybridApplication.ps1' }
+$global:Started = New-Object System.Collections.Generic.List[object]
+function Start-Process { param($FilePath, $ArgumentList) $Started.Add(@{ File = $FilePath; Args = $ArgumentList }) }
+function global:New-SettingOverride { [CmdletBinding()] param($Name, $Component, $Section, $Parameters, $Reason) $Calls.Add("New-SettingOverride $Name $Component $Section $($Parameters -join ',')") }
+function global:Get-ExchangeDiagnosticInfo { [CmdletBinding()] param($Server, $Process, $Component, $Argument) $Calls.Add("Refresh $Server $Process $Component $Argument") }
+$global:LocalName = 'EX01'; $global:LocalBuild = '15.2.1748.24'; $global:Core = $false; $global:Unreach = @()
+$savedExPath = $env:ExchangeInstallPath; $env:ExchangeInstallPath = 'C:\Program Files\Microsoft\Exchange Server\V15\'
+function Get-LocalServerName { $global:LocalName }
+function Get-LocalExchangeBuild { [version]$global:LocalBuild }
+function Test-ServerCore { $global:Core }
+function Get-HybridAppUnreachable { $global:Unreach }
+$startedCmd = { if ($Started.Count) { [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(@($Started[-1].Args)[-1])) } else { '' } }
+
+# Incomplete: app ID, no setting override -> the tool enables it itself
+$global:Evo = @([pscustomobject]@{ Name = 'EvoSts - 1234'; Realm = 'tenant-guid'; ApplicationIdentifier = $appId }); $global:Ovr = @()
+$script:ui.DryRunCheck.IsChecked = $true; $Calls.Clear(); $mark = (& $logText).Length
+Invoke-SetupHybridApp
+$runLog = (& $logText).Substring($mark)
+Assert-That 'setup (dry run), app without override: New-SettingOverride and refresh per server logged, nothing changed' ($Calls.Count -eq 0 -and $runLog -match '\[DRY RUN\] New-SettingOverride -Name "EnableExchangeHybrid3PAppFeature"' -and $runLog -match '\[DRY RUN\] Get-ExchangeDiagnosticInfo -Server EX02 .*-Argument Refresh')
+$script:ui.DryRunCheck.IsChecked = $false; $mark = (& $logText).Length
+Invoke-SetupHybridApp
+$runLog = (& $logText).Substring($mark)
+Assert-That 'setup, app without override: override created with Microsoft''s values, both servers refreshed, undo logged' (@($Calls)[0] -eq 'New-SettingOverride EnableExchangeHybrid3PAppFeature Global ExchangeOnpremAsThirdPartyAppId Enabled=true' -and @($Calls -like 'Refresh EX0? Microsoft.Exchange.Directory.TopologyService VariantConfiguration Refresh').Count -eq 2 -and $runLog -match 'Rollback: Get-SettingOverride .*ExchangeOnpremAsThirdPartyAppId.*Remove-SettingOverride' -and $Started.Count -eq 0)
+
+# Shared: all-in-one setup in a new EMS window, only where it can work
+$global:Evo[0].ApplicationIdentifier = $null; $Calls.Clear(); $Started.Clear(); $global:Shown = $null
+$global:LocalName = 'ADMINPC'
+Invoke-SetupHybridApp
+Assert-That 'setup, shared, not on an Exchange server: refused with the split-mode commands (tenant ID filled in), nothing started' ($Started.Count -eq 0 -and $global:Shown.Icon -eq 'Warning' -and $global:Shown.Message -match 'not an Exchange mailbox server' -and $global:Shown.Message -match '-CreateApplication -UpdateCertificate -CertificateMethod File' -and $global:Shown.Message -match '-ConfigureAuthServer .*-TenantId tenant-guid')
+$global:LocalName = 'EX01'; $global:LocalBuild = '15.2.1748.10'; $global:Unreach = @('graph.microsoft.com'); $global:Shown = $null
+Invoke-SetupHybridApp
+Assert-That 'setup, shared: old local build and no HTTPS to Graph are both reported, nothing started' ($Started.Count -eq 0 -and $global:Shown.Message -match 'runs build 15\.2\.1748\.10' -and $global:Shown.Message -match 'No HTTPS connection from this server to graph\.microsoft\.com')
+$global:LocalBuild = '15.2.1748.24'; $global:Unreach = @(); $global:Core = $true; $global:Shown = $null
+Invoke-SetupHybridApp
+Assert-That 'setup, shared: Server Core refused' ($Started.Count -eq 0 -and $global:Shown.Message -match 'Server Core')
+$global:Core = $false
+$script:ui.DryRunCheck.IsChecked = $true; $mark = (& $logText).Length
+Invoke-SetupHybridApp
+Assert-That 'setup, shared (dry run): all-in-one command logged, nothing started' ($Started.Count -eq 0 -and (& $logText).Substring($mark) -match '\[DRY RUN\] .*-FullyConfigureExchangeHybridApplication')
+$script:ui.DryRunCheck.IsChecked = $false
+Invoke-SetupHybridApp
+$cmd = & $startedCmd
+Assert-That 'setup, shared: Microsoft''s script runs -FullyConfigureExchangeHybridApplication in a new window that loads the EMS first' ($Started.Count -eq 1 -and @($Started[0].Args) -contains '-NoExit' -and $cmd -match 'RemoteExchange\.ps1''; Connect-ExchangeServer -auto' -and $cmd -match 'ConfigureExchangeHybridApplication\.ps1'' -FullyConfigureExchangeHybridApplication' -and $cmd.IndexOf('Connect-ExchangeServer') -lt $cmd.IndexOf('-FullyConfigure') -and $Calls.Count -eq 0)
+
+# Dedicated: clean-up of the shared service principal, only after the live test passed
+$global:Evo[0].ApplicationIdentifier = $appId
+$global:Ovr = @([pscustomobject]@{ Name = 'EnableExchangeHybrid3PAppFeature'; ComponentName = 'Global'; SectionName = 'ExchangeOnpremAsThirdPartyAppId'; Parameters = @('Enabled=true'); Server = $null })
+$global:Builds = @{ 'ex01.contoso.local' = '15.02.1748.024'; 'ex02.contoso.local' = '15.02.2562.017' }
+$global:OAuth = [pscustomobject]@{ ResultType = 'Failure'; Detail = [pscustomobject]@{ FullId = '' } }
+$Started.Clear(); $global:Shown = $null
+Invoke-SetupHybridApp
+Assert-That 'setup, dedicated but live test failing: clean-up NOT offered' ($Started.Count -eq 0 -and $global:Shown.Message -match 'live test did not pass')
+$global:OAuth = [pscustomobject]@{ ResultType = 'Success'; Detail = [pscustomobject]@{ FullId = "L:$appId-AS:x" } }
+Invoke-SetupHybridApp
+$cmd = & $startedCmd
+Assert-That 'setup, dedicated and working: clean-up of the shared service principal in a new window (no EMS needed)' ($Started.Count -eq 1 -and $cmd -match '-ResetFirstPartyServicePrincipalKeyCredentials' -and $cmd -notmatch 'Connect-ExchangeServer')
+
+$global:Evo = @(); $Org.Hybrid = $null; $Started.Clear(); $Calls.Clear(); $global:Shown = $null
+Invoke-SetupHybridApp
+Assert-That 'setup, not hybrid: nothing to set up' ($Started.Count -eq 0 -and $Calls.Count -eq 0 -and $global:Shown.Message -match 'no hybrid app to set up')
+Set-Item function:Get-HybridAppScript $origGetScript
+$env:ExchangeInstallPath = $savedExPath
+Remove-Item function:Start-Process, function:Get-LocalServerName, function:Get-LocalExchangeBuild, function:Test-ServerCore, function:Get-HybridAppUnreachable
+$script:ui.DryRunCheck.IsChecked = $true; Reset-MockOrg
 $global:Evo = @(); $global:Ovr = @()
 Remove-Item function:Invoke-Command, function:Show-InfoBox
 Reset-MockOrg
