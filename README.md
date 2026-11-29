@@ -5,11 +5,11 @@ A single-file PowerShell **WPF GUI** for replacing the public IIS/SMTP certifica
 - a CSR completed by a commercial or internal CA;
 - a **free certificate** from Let's Encrypt, ZeroSSL, Google Trust Services, SSL.com or Actalis.
 
-It covers the whole process: inventory, validation, import, enable, SMTP connectors and hybrid, verification, rollback, safe removal of the old certificate and automatic renewal. **Dry run** is on by default.
+It covers the whole process: inventory, validation, import, enable, SMTP connectors and hybrid, verification, rollback, safe removal of the old certificate and automatic renewal. Tab 6 adds tools around the certificate: an expiry report by e-mail, fixing Exchange URLs, TLS/Extended Protection/Kerberos checks, DANE and MTA-STS, and hybrid Graph/free-busy checks. The tool updates itself from GitHub releases. **Dry run** is on by default.
 
 ![Main window](docs/main-window.png)
 
-**Contents:** [Features](#features) · [Requirements](#requirements) · [Quick start](#quick-start) · [Step-by-step](#step-by-step) · [Certificate already issued or installed](#certificate-already-issued-or-installed) · [CSR](#commercial-or-internal-ca-csr) · [Auth certificate](#auth-oauth-certificate) · [SMTP connectors](#smtp-connectors-default-frontend) · [Hybrid](#hybrid-exchange-online) · [POP3/IMAP4](#pop3-and-imap4) · [Mail flow checks](#mail-flow-checks) · [Rollback](#rollback) · [Edge](#edge-transport-servers) · [HAProxy](#haproxy-tls-termination) · [Free certificates](#free-certificates-acme) · [Automatic renewal](#automatic-renewal--renew) · [Things to know](#things-to-know) · [Known limitations](#known-limitations) · [Testing](#testing-without-exchange) · [Parameters](#parameters)
+**Contents:** [Features](#features) · [Requirements](#requirements) · [Quick start](#quick-start) · [Step-by-step](#step-by-step) · [Certificate already issued or installed](#certificate-already-issued-or-installed) · [CSR](#commercial-or-internal-ca-csr) · [Auth certificate](#auth-oauth-certificate) · [SMTP connectors](#smtp-connectors-default-frontend) · [Hybrid](#hybrid-exchange-online) · [POP3/IMAP4](#pop3-and-imap4) · [Mail flow checks](#mail-flow-checks) · [Rollback](#rollback) · [Edge](#edge-transport-servers) · [HAProxy](#haproxy-tls-termination) · [Free certificates](#free-certificates-acme) · [Automatic renewal](#automatic-renewal--renew) · [Things to know](#things-to-know) · [Known limitations](#known-limitations) · [Admin tools (tab 6)](#admin-tools-tab-6) · [Updates](#updates) · [Testing](#testing-without-exchange) · [Parameters](#parameters)
 
 ## Features
 
@@ -44,6 +44,8 @@ It covers the whole process: inventory, validation, import, enable, SMTP connect
 - **Verification on the network**: opens a real TLS connection to each server on port 443 and compares the served thumbprint with the new certificate. It also checks SMTP port 25 with STARTTLS (for information only), POP3 (995) and IMAP4 (993) when the certificate is enabled for them, and any extra endpoints you list, such as a load balancer or public name. An extra endpoint that serves a different certificate is a **FAIL**: with Extended Protection, which is on by default since Exchange 2019 CU14, Windows authentication through it breaks.
 - **Rolling restart**: `iisreset /noforce` and a Frontend Transport restart, one server at a time, waiting until each server answers on 443 again.
 - **Automatic renewal**: `-Renew` renews a free certificate and installs it on all servers. A button creates the scheduled task, and another tests it once through Task Scheduler without changing anything. See [Automatic renewal](#automatic-renewal--renew).
+- **Admin tools (tab 6)**: daily certificate expiry report by e-mail, **Fix Exchange URLs**, TLS settings and Extended Protection checks, Microsoft's Health Checker, Kerberos ASA check and roll, DANE (TLSA publishing via Cloudflare), MTA-STS and TLS-RPT, Graph API readiness for hybrid and a free/busy test. See [Admin tools](#admin-tools-tab-6).
+- **Self-update**: checks GitHub releases at start and installs a new version only after checking its SHA-256, that it parses, its version and (if your copy is signed) its signer. See [Updates](#updates).
 - **Safe removal of the old certificate**: a certificate is removed only if:
   - its server passed verification
   - it is not the current, previous or next Auth certificate, or the internal transport certificate
@@ -68,7 +70,7 @@ It covers the whole process: inventory, validation, import, enable, SMTP connect
 | PowerShell | **Windows PowerShell 5.1** (`powershell.exe`, not PowerShell 7), run as administrator |
 | .NET Framework | 4.7.2 or newer |
 | Permissions | Organization Management (or a role that can manage Exchange certificates, connectors and transport services) |
-| Network | From the machine running the tool to each server's FQDN on TCP 443 (and 25 for the SMTP check, 995/993 for POP/IMAP). **PowerShell remoting** (WinRM, 5985) to each server for the Auth certificate renewal, the rolling restart and the server builds in the hybrid app check. Remote service control (RPC/SMB, 135/445) to restart Frontend Transport and POP/IMAP. Outbound HTTPS to `dns.google` or `cloudflare-dns.com` for the DANE check (skipped if blocked). |
+| Network | From the machine running the tool to each server's FQDN on TCP 443 (and 25 for the SMTP check, 995/993 for POP/IMAP). **PowerShell remoting** (WinRM, 5985) to each server for the Auth certificate renewal, the rolling restart and the server builds in the hybrid app check. Remote service control (RPC/SMB, 135/445) to restart Frontend Transport and POP/IMAP. Outbound HTTPS to `dns.google` or `cloudflare-dns.com` for the DANE check (skipped if blocked). Tab 6: remoting also for the TLS, Extended Protection and build checks; `api.github.com`/`github.com` for updates, Health Checker and the hybrid script; `api.cloudflare.com` for TLSA publishing. |
 | Certificate | A PFX (`.pfx`/`.p12`) **with private key**, ideally including the intermediate CA certificates, **or** a free ACME certificate (see below) |
 | Hybrid (optional) | Step D: the [ExchangeOnlineManagement](https://www.powershellgallery.com/packages/ExchangeOnlineManagement) module (the tool offers to install it for the current user, and also finds a copy installed from PowerShell 7) and an Exchange administrator in Exchange Online. Auth certificate upload: a Global Administrator or Application Administrator in Entra ID, outbound HTTPS to `github.com` and Microsoft Graph, and a domain-joined machine. |
 | Free certificates only | The [Posh-ACME](https://www.powershellgallery.com/packages/Posh-ACME) module (the tool can install it), outbound HTTPS to the CA's ACME server, and public DNS names. HTTP-01 also needs inbound port 80 from the internet to the Exchange servers and admin share access (`\\server\C$`) to each server. |
@@ -95,7 +97,8 @@ It covers the whole process: inventory, validation, import, enable, SMTP connect
 > - tab 2: the CSR buttons;
 > - tab 3: Steps A to D, *Roll back*;
 > - tab 4: *Rolling restart*;
-> - tab 5: removal.
+> - tab 5: removal;
+> - tab 6: the buttons ending in `...` (*Fix URLs*, *Roll ASA*, *Publish/Remove TLSA*, *Enable Graph API flow*, the report task).
 
 | Tab | What happens | Changes anything? |
 |---|---|---|
@@ -105,6 +108,7 @@ It covers the whole process: inventory, validation, import, enable, SMTP connect
 | **3. Import & enable** | **Step A**: import the PFX on all selected servers. **Step B**: enable it for IIS and SMTP, and for POP3/IMAP4 if you tick that option (see [POP3 and IMAP4](#pop3-and-imap4)). **Step C**: update the SMTP connectors and the hybrid configuration (see [SMTP connectors](#smtp-connectors-default-frontend)). **Step D** (hybrid, optional): the Exchange Online connectors (see [Hybrid](#hybrid-exchange-online)). The old certificate stays on the servers. Below the steps: [Roll back from snapshot](#rollback), [Create Edge Transport package](#edge-transport-servers) and [Create HAProxy package](#haproxy-tls-termination). | Yes |
 | **4. Verify** | Checks that Exchange has the new certificate enabled for IIS and SMTP and that it is served on port 443 (and 995/993 for POP/IMAP). You can add extra endpoints, such as `mail.contoso.com` or a load balancer address, to check too; they must serve the new certificate. **Rolling restart** restarts IIS and Frontend Transport one server at a time if a server still serves the old certificate. | No (except Rolling restart) |
 | **5. Remove old certificate** *(optional)* | Click **Load candidates**. The `Blockers` column shows why a certificate can't be removed yet. Select the rows to remove and confirm. | Yes |
+| **6. Admin tools** | Report, URLs, security checks, DANE/MTA-STS, hybrid checks, updates. See [Admin tools](#admin-tools-tab-6). | Only the buttons ending in `...` |
 
 ## Certificate already issued or installed
 
@@ -410,6 +414,128 @@ Register-ScheduledTask -TaskName 'ExchangeCertTool renewal' -Action $action -Tri
 
 Without `-Live`, the run is a dry run: it stops before the ACME request (or, if it can reuse a saved certificate, after logging Steps A to C). Exit code 0 means renewed, nothing to do, or dry run; 1 means it failed. Servers added to the organization after the setup aren't included: the log warns about them, and you repeat step 1 with all servers selected.
 
+## Admin tools (tab 6)
+
+Checks are read-only. Buttons ending in `...` change something: they ask first and follow **Dry run**. The results go to the log, and problems are also shown in a dialog.
+
+### Certificate expiry report
+
+**Run report now** lists every certificate in use, with its status: OK, WARN within the warning days (default 30; 60 for the Auth certificate), CRITICAL within 7 days, or EXPIRED. It covers:
+- the Exchange certificates that have services, once per certificate, with the servers it's on;
+- the Auth certificate (current and next), and a missing one;
+- every Send/Receive connector and the hybrid configuration pinned to a certificate. A pin to a certificate that isn't installed is CRITICAL, because STARTTLS on that connector fails;
+- what each server **really serves** on 443 and 25, and on each **extra endpoint**: a load balancer, HAProxy, or Edge on `:25`.
+
+**Create daily report task...** registers *ExchangeCertTool certificate report*. It runs as you (the password goes to Task Scheduler only) and runs `-Report`, which e-mails the result. With *E-mail only when something expires soon or is wrong*, a day where everything is OK sends nothing. The report also mentions a newer tool version. Exit codes: 0 OK, 1 warning or critical, 2 the report failed.
+
+```powershell
+powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\\ExchangeCertTool.ps1 -Report -WarnDays 30 -ReportEndpoints lb.contoso.com,edge01.contoso.com:25 -ReportOnlyProblems -NotifyTo admin@contoso.com
+```
+
+### Exchange URLs (namespace)
+
+**Check URLs** compares, on the selected servers:
+- `InternalUrl` and `ExternalUrl` of OWA, ECP, EWS, OAB, ActiveSync and MAPI;
+- the Autodiscover SCP;
+- the Outlook Anywhere host names.
+
+They're compared with the names on the certificate: the validated new one, otherwise the one on IIS. **Fix URLs...** sets the ones that aren't on the certificate to the **namespace** (default: the first name on the certificate) and the **Autodiscover** name. It handles each value as follows:
+
+| Value | What happens |
+|---|---|
+| On the certificate already | Left alone |
+| Internal (`.local`, single-label) or another name | Changed; the path is kept (`/owa`, `/EWS/Exchange.asmx` …) |
+| Empty `ExternalUrl` / Outlook Anywhere external host | Left empty, unless you tick *Also fill empty external URLs* |
+| PowerShell virtual directory | Never touched (it must keep the server name) |
+
+Outlook Anywhere keeps its `*ClientsRequireSsl` and authentication settings.
+
+- **Before changing anything**, the tool shows how the names resolve from the server. Internal clients need **split DNS** for the namespace.
+- **Rollback:** every change is logged, and `logs\\Rollback-URLs_<timestamp>.ps1` holds the commands that restore the old values.
+
+### Server security
+
+**Check TLS and Extended Protection** reads each selected server through PowerShell remoting:
+
+| Check | Problem when |
+|---|---|
+| TLS 1.2 (Schannel, server and client) | Disabled: **FAIL** |
+| TLS 1.0 / 1.1 | Not disabled. Shown as INFO, with Microsoft's advice to disable them once clients are ready. |
+| .NET 4 `SystemDefaultTlsVersions` and `SchUseStrongCrypto` (64- and 32-bit) | Not `1`: **FAIL** |
+| Any of these values | Different between servers: **WARN**, because servers behind one load balancer should match |
+| Extended Protection (`applicationHost.config`, token checking per virtual directory) | On some servers and off on others: **WARN** |
+| Outlook Anywhere `SSLOffloading` with Extended Protection on | **FAIL**, because Outlook can't connect |
+| Load balancer endpoints (from the report and tab 4) with Extended Protection on | Serve a different certificate than Exchange: **FAIL** |
+
+**Run Health Checker...** downloads Microsoft's [HealthChecker.ps1](https://microsoft.github.io/CSS-Exchange/Diagnostics/HealthChecker/) and runs it only if its Microsoft signature is valid. It runs in a new Exchange Management Shell window for the selected servers and opens its HTML report from `logs\\HealthChecker_<timestamp>`.
+
+### Kerberos for the load-balanced namespace (ASA)
+
+**Check ASA** reads `Get-ClientAccessService -IncludeAlternateServiceAccountCredentialStatus` on the selected servers, and `setspn -Q http/<name>` for the namespace and Autodiscover names:
+
+| Finding | Result |
+|---|---|
+| Some servers have the ASA credential, others don't | **FAIL**: Kerberos clients fail on those servers |
+| Different ASA accounts | **FAIL** |
+| SPN missing, on another account, or duplicated | **FAIL**, with the `setspn -S` command |
+| No ASA at all | INFO: NTLM is used, and Kerberos is optional |
+
+**Roll ASA credential...** runs Exchange's own `RollAlternateServiceAccountPassword.ps1 -ToEntireForest -GenerateNewPasswordFor <ASA>` in a new EMS window. That also gives the credential to servers that lack it. Setting up an ASA for the first time is described [by Microsoft](https://learn.microsoft.com/en-us/exchange/architecture/client-access/kerberos-auth-for-load-balanced-client-access).
+
+### Mail security: DANE, MTA-STS, TLS-RPT
+
+**Check DANE and MTA-STS** checks, for each public authoritative accepted domain:
+- the MX hosts, and which of them are on these servers;
+- **DANE**: whether a TLSA record of `_25._tcp.<mx>` matches the certificate served on port 25 now, and the validated new one;
+- **MTA-STS**: the `_mta-sts` TXT record, the policy at `https://mta-sts.<domain>/.well-known/mta-sts.txt`, whether its `mx:` lines cover every MX, and whether port 25 serves a trusted certificate for the MX name. In `enforce` mode a mismatch is a FAIL;
+- **TLS-RPT**: the `_smtp._tls` TXT record.
+
+**DANE at a certificate change**, with the Cloudflare token from tab 1b:
+
+1. **Publish TLSA for the new certificate (Cloudflare)...** adds `3 1 1 <SHA-256 of the public key>` for the new certificate next to the existing records. Wait for the TTL (an hour to be safe), then run Step B/C.
+2. **Remove old TLSA records (Cloudflare)...** deletes, after the swap, only the `3 1 1` records that match neither the certificate served on port 25 nor the validated new certificate. `2 x x` (CA) records stay, and the log has the data to re-create what was deleted.
+
+Publishing for an MX that has no TLSA yet needs the checkbox and active DNSSEC on the zone. Without Cloudflare, publish the record that the check shows at your DNS host.
+
+**Create MTA-STS / TLS-RPT files** writes, under `logs\\MtaSts_<timestamp>`:
+- a policy per domain, in mode `testing` (or `enforce` if ticked), with the domain's MX hosts. Exchange Online Protection MX hosts are written as `*.mail.protection.outlook.com`;
+- `README-DNS.txt` with the `_mta-sts` and `_smtp._tls` TXT records and the hosting steps.
+
+Nothing is published.
+
+### Hybrid: Graph API flow and free/busy
+
+- **Check Graph API readiness**: since the May 2026 Hotfix Update, Exchange SE can use Microsoft Graph instead of EWS for hybrid free/busy, MailTips (automatic replies only) and photos. Archive in the cloud stays on EWS. The tool checks:
+  - the dedicated hybrid app;
+  - every server on **15.2.2562.41** or later;
+  - Microsoft 365 **Global**, the only cloud where Microsoft supports it now;
+  - the `RouteThroughMSGraph` setting override.
+- **Enable Graph API flow...**: only when ready, runs Microsoft's `-FullyConfigureExchangeHybridApplication` again in an EMS window. Answer *Yes* to the Graph permissions there. The EWS permission stays.
+- **Test free/busy setup**:
+  - the hybrid app and the OAuth live test;
+  - the IntraOrganizationConnector to `*.mail.onmicrosoft.com`: enabled, and its discovery endpoint reachable;
+  - the organization relationship;
+  - the EWS `ExternalUrl`: set, and in public DNS.
+
+  When you're signed in to Exchange Online (tab 3, *Check Exchange Online connectors*), it also checks the cloud IntraOrganizationConnector and runs `Test-OAuthConnectivity` from Exchange Online to your EWS URL. It checks the configuration, but it doesn't look up a calendar.
+
+## Updates
+
+At start (switch it off on tab 6) and with **Check for updates now**, the tool reads the latest release of this repository. When a newer version exists, it shows the release notes:
+- **Yes** updates now;
+- **No** asks again next time;
+- **Cancel** skips this version. *Check for updates now* still offers it.
+
+The update is installed only if all of these pass:
+1. the downloaded `ExchangeCertTool.ps1` matches the release's `ExchangeCertTool.ps1.sha256`;
+2. it parses;
+3. it contains the release's version number;
+4. **if your copy is Authenticode-signed**, the new one is validly signed by the same signer.
+
+The previous version is kept as `ExchangeCertTool.ps1.v<old version>.bak` next to the script, and the log contains the command to put it back. The tool then restarts. Unattended runs (`-Renew`, `-Report`) never update themselves; `-Report` only mentions a newer version.
+
+The SHA-256 file comes from the same release. It proves that the download is complete and unchanged, not who published it. If you need that, sign the script with your own code-signing certificate: from then on, only updates signed by the same signer are accepted.
+
 ## Things to know
 
 - **Port 443 still serves the old certificate after enabling.** Check the HTTPS binding on *Default Web Site* in IIS Manager. If the binding is correct, click **Rolling restart...** on tab 4 during a quiet period (or run `iisreset /noforce` on each server).
@@ -425,6 +551,7 @@ Without `-Live`, the run is a dry run: it stops before the ACME request (or, if 
 ## Known limitations
 
 - **Rollback** needs the old certificate to be still installed. Snapshots from older versions of the tool don't record self-signed IIS certificates or empty POP/IMAP names, so those aren't restored from them.
+- **Tab 6 tools** are tested against mocked Exchange, Cloudflare, DNS, remoting, Task Scheduler and GitHub. The self-update test does the real install path on a copy of the script. Run each check once in your environment before relying on it.
 - **`-Renew` and the renewal task** are tested here against mocked Exchange and Task Scheduler cmdlets. On your server, **Test the task...** does one real dry run through Task Scheduler. Use it before relying on the task.
 - **Exchange Online and Entra ID** (Step D, the Auth upload, the hybrid app setup) need an interactive sign-in, so unattended `-Renew` can't change anything there. Step D and the hybrid app check and setup have been tested against mocked cmdlets only. The Auth upload, creating the app and the clean-up are done by Microsoft's script, which the tool only starts.
 - **HAProxy** is handled through a package that you copy and run yourself; the tool doesn't connect to it. Other load balancers (F5, KEMP, NGINX) need the certificate installed by hand.
@@ -447,7 +574,14 @@ Without `-Live`, the run is a dry run: it stops before the ACME request (or, if 
 - the follow-up after Exchange switches to the scheduled Auth certificate;
 - the Edge package;
 - the HAProxy package: the script runs for real with bash and `openssl` against a throwaway PFX (check only, install, backup, failed `haproxy -c`, wrong PFX, `haproxy` missing). It is skipped if Git for Windows isn't installed;
-- unattended renewal, including `-ForceRenew`, which must not reuse the certificate already on IIS.
+- unattended renewal, including `-ForceRenew`, which must not reuse the certificate already on IIS;
+- tab 6:
+  - the expiry report (levels, pins to missing certificates, served certificates, `-Report` e-mail, the task);
+  - Fix URLs (plan, rollback script, Outlook Anywhere settings kept, empty external URLs);
+  - TLS and Extended Protection findings, the ASA check and roll, Health Checker;
+  - DANE publish and clean-up (the new certificate's record is never deleted), MTA-STS policies and files;
+  - Graph readiness and enabling, the free/busy test;
+- the self-update: SHA-256 mismatch, wrong version, skip a version, offline, and a real install with backup on a copy of the script.
 
 It prints PASS/FAIL per check and exits with 1 if any check fails:
 
@@ -474,9 +608,13 @@ For your own experiments, dot-source the script with `-LoadOnly`. This defines t
 | `-RemoveOld` | With `-Renew`: remove the previous IIS certificate after every server passed verification |
 | `-RenewDays <n>` | With `-Renew`: renew when the current certificate has fewer days left. Default: 30 |
 | `-ForceRenew` | With `-Renew`: request a new certificate now, whatever the days left (never reuses the one on IIS) |
-| `-NotifyTo <address[]>` | With `-Renew`: e-mail the log to these addresses when a renewal ran, failed or was a dry run |
-| `-NotifyFrom <address>` | With `-Renew`: sender address. Default: `ExchangeCertTool@<default accepted domain>` |
-| `-SmtpServer <host>` | With `-Renew`: SMTP server for the e-mail. Default: `localhost` (the Exchange server itself) |
+| `-NotifyTo <address[]>` | With `-Renew` or `-Report`: e-mail the log to these addresses when a renewal ran, failed or was a dry run |
+| `-NotifyFrom <address>` | With `-Renew` or `-Report`: sender address. Default: `ExchangeCertTool@<default accepted domain>` |
+| `-SmtpServer <host>` | With `-Renew` or `-Report`: SMTP server for the e-mail. Default: `localhost` (the Exchange server itself) |
+| `-Report` | [Certificate expiry report](#certificate-expiry-report) without the GUI, for a scheduled task. Read-only. Exit code 0 OK, 1 problems, 2 failed |
+| `-WarnDays <n>` | With `-Report`: warn when fewer days are left. Default: 30 (60 for the Auth certificate) |
+| `-ReportEndpoints <host[:port][]>` | With `-Report`: extra endpoints to check, such as a load balancer or Edge `:25`. Default port 443 |
+| `-ReportOnlyProblems` | With `-Report`: send no e-mail when everything is OK |
 
 ## Disclaimer
 

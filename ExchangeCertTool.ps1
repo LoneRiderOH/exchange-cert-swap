@@ -30,12 +30,17 @@
                                 SMTP 25 STARTTLS, POP/IMAP and extra endpoints. Rolling restart.
       5. Remove old           - optional; refuses to remove certificates still in use (Auth, internal
                                 transport, IIS, connectors, hybrid configuration, or unverified server).
+      6. Admin tools          - certificate expiry report (and -Report task), Fix Exchange URLs, TLS and
+                                Extended Protection checks, Health Checker, Kerberos ASA, DANE (TLSA via
+                                Cloudflare), MTA-STS/TLS-RPT, hybrid Graph API readiness, free/busy test,
+                                and self-update from GitHub releases.
 
     "Dry run" is ON by default: every command is written to the log and nothing is changed.
     Every action is logged to .\logs\CertSwap_<timestamp>.log (CertRenew_<timestamp>.log for -Renew).
     Secrets (PFX passwords, API tokens, task passwords) are never logged.
 
-    Without the GUI, -Renew renews a free ACME certificate unattended, for a scheduled task.
+    Without the GUI, -Renew renews a free ACME certificate unattended, and -Report e-mails a certificate
+    expiry report; both are meant for scheduled tasks.
 
 .PARAMETER LogDirectory
     Folder for log files. Default: <script folder>\logs
@@ -64,14 +69,28 @@
     certificate that is already on IIS.
 
 .PARAMETER NotifyTo
-    With -Renew: e-mail address(es) that receive the run's log when a renewal ran, failed or was a dry run.
+    With -Renew or -Report: e-mail address(es) that receive the run's log when a renewal ran, failed or was a dry run.
     Several addresses can be given as a list or as one comma-separated string.
 
 .PARAMETER NotifyFrom
-    With -Renew: sender address. Default: ExchangeCertTool@<default accepted domain>.
+    With -Renew or -Report: sender address. Default: ExchangeCertTool@<default accepted domain>.
 
 .PARAMETER SmtpServer
-    With -Renew: SMTP server for the report. Default: localhost (the Exchange server itself).
+    With -Renew or -Report: SMTP server for the e-mail. Default: localhost (the Exchange server itself).
+
+.PARAMETER Report
+    Read-only certificate expiry report without the GUI (scheduled task): Exchange certificates, the Auth
+    certificate, connector pins and what each server and extra endpoint serves. E-mailed with -NotifyTo.
+    Exit code 0 = all OK, 1 = something expires soon or is wrong, 2 = the report failed.
+
+.PARAMETER WarnDays
+    With -Report: warn when fewer days are left. Default 30 (the Auth certificate: 60).
+
+.PARAMETER ReportEndpoints
+    With -Report: extra endpoints (host or host:port, default port 443), e.g. a load balancer or Edge:25.
+
+.PARAMETER ReportOnlyProblems
+    With -Report: send no e-mail when everything is OK.
 
 .EXAMPLE
     powershell.exe -STA -ExecutionPolicy Bypass -File .\ExchangeCertTool.ps1
@@ -87,6 +106,11 @@
     powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\ExchangeCertTool.ps1 -Renew -Live -RemoveOld -NotifyTo admin@contoso.com
 
     What the scheduled renewal task runs (tab 1b creates it).
+
+.EXAMPLE
+    powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\ExchangeCertTool.ps1 -Report -ReportEndpoints lb.contoso.com -ReportOnlyProblems -NotifyTo admin@contoso.com
+
+    What the daily certificate report task runs (tab 6 creates it).
 
 .LINK
     https://github.com/LoneRiderOH/exchange-cert-swap
@@ -2144,8 +2168,8 @@ function Enable-HybridAppOverride {
     if (-not (Test-DryRun)) { Write-Log 'Dedicated hybrid app enabled. In a few minutes click "Check hybrid app": the live test should show the app ID.' OK }
 }
 
-function Start-HybridAppFullSetup {
-    param([Parameter(Mandatory)]$Status)
+# Why Microsoft's all-in-one mode cannot run on this machine (empty = it can).
+function Get-AllInOneBlockers {
     $local = Get-LocalServerName
     $blockers = New-Object System.Collections.Generic.List[string]
     if (-not $script:State.Servers.ContainsKey($local)) { $blockers.Add("This machine ($local) is not an Exchange mailbox server. Microsoft's all-in-one setup must run on one.") }
@@ -2157,6 +2181,12 @@ function Start-HybridAppFullSetup {
     if (Test-ServerCore) { $blockers.Add('This is Windows Server Core; the all-in-one setup does not support it.') }
     $unreach = @(Get-HybridAppUnreachable)
     if ($unreach) { $blockers.Add("No HTTPS connection from this server to $($unreach -join ' and ') (needed for the sign-in and to create the app).") }
+    $blockers.ToArray()   # unrolled on purpose: callers use @(Get-AllInOneBlockers)
+}
+
+function Start-HybridAppFullSetup {
+    param([Parameter(Mandatory)]$Status)
+    $blockers = @(Get-AllInOneBlockers)
     $tenants = @($Status.AuthServers | Where-Object { -not $_.AppId })
     $tenantNote = if ($tenants.Count -gt 1) { "`n`nThere are $($tenants.Count) tenants without an app ($(($tenants | ForEach-Object { $_.Realm }) -join ', ')): run the setup once per tenant and sign in with an account of that tenant each time." } else { '' }
 
@@ -4305,6 +4335,316 @@ function Invoke-AsaRoll {
 }
 
 # ---------------------------------------------------------------------------------------------
+# Mail security - tab 6: DANE (TLSA) for the MX hosts on these servers, MTA-STS and TLS-RPT.
+# TLSA records can be published and cleaned up through the Cloudflare API (token from tab 1b).
+# ---------------------------------------------------------------------------------------------
+function Get-NewCertX509 {
+    if (-not $script:State.Validated) { return $null }
+    if ($script:State.NewCert -is [System.Security.Cryptography.X509Certificates.X509Certificate2]) { return $script:State.NewCert }
+    foreach ($s in @($script:State.Servers.Keys)) { $x = ConvertTo-X509 (Get-ExchangeCertSafe -Server $s -Thumbprint $script:State.NewThumb); if ($x) { return $x } }
+    $null
+}
+
+function Get-Tlsa311 { param([Parameter(Mandatory)]$Cert) ConvertTo-HexString ([System.Security.Cryptography.SHA256]::Create().ComputeHash((Get-CertSpki $Cert))) }
+
+# Public authoritative accepted domains with their MX hosts; Own = the MX host is on these servers' certificate.
+function Get-MailDomains {
+    param([string[]]$CertNames)
+    $doms = @()
+    try {
+        $doms = @(Get-AcceptedDomain -ErrorAction Stop | Where-Object { "$($_.DomainType)" -eq 'Authoritative' -and "$($_.DomainName)" -notmatch '\*' -and "$($_.DomainName)" -notlike '*.onmicrosoft.com' } |
+            ForEach-Object { "$($_.DomainName)".ToLowerInvariant() } | Where-Object { -not (Test-InternalHostName $_) } | Select-Object -First 20)
+    }
+    catch { Write-Log "Get-AcceptedDomain failed: $($_.Exception.Message)" WARN }
+    foreach ($d in $doms) {
+        $mx = @(Resolve-PublicName -Name $d -Type MX | Where-Object { $_.Type -eq 'MX' } | Sort-Object Preference | ForEach-Object { "$($_.NameExchange)".TrimEnd('.').ToLowerInvariant() } | Select-Object -Unique)
+        [pscustomobject]@{ Domain = $d; Mx = $mx; OwnMx = @($mx | Where-Object { $CertNames.Count -and (Test-HostCovered -HostName $_ -CertNames $CertNames) }) }
+    }
+}
+
+function Get-PublicTxt { param([string]$Name) @(Resolve-PublicName -Name $Name -Type TXT | Where-Object { $_.Type -eq 'TXT' } | ForEach-Object { (@($_.Strings) -join '') }) }
+
+function Get-MtaStsPolicyText {
+    param([Parameter(Mandatory)][string]$Domain)
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    "$((Invoke-WebRequest -Uri "https://mta-sts.$Domain/.well-known/mta-sts.txt" -UseBasicParsing -TimeoutSec 15 -ErrorAction Stop).Content)"
+}
+
+function Test-MtaStsMxMatch { param([string]$Mx, [string[]]$Patterns) [bool]@($Patterns | Where-Object { $_ -eq $Mx -or ($_.StartsWith('*.') -and $Mx.EndsWith($_.Substring(1)) -and ($Mx.Substring(0, $Mx.Length - $_.Length + 1)) -notmatch '\.') }) }
+
+function Get-MailSecurityReport {
+    $rows = New-Object System.Collections.Generic.List[object]
+    $add = { param($Where, $Status, $Check, $Detail) $rows.Add([pscustomobject]@{ Server = $Where; Status = $Status; Check = $Check; Detail = $Detail }) }
+    $certNames = @(Get-NamespaceCertNames)
+    $new = Get-NewCertX509
+    $newHash = if ($new) { Get-Tlsa311 $new } else { '' }
+    foreach ($d in @(Get-MailDomains -CertNames $certNames)) {
+        if (-not $d.Mx) { & $add $d.Domain 'WARN' 'MX' 'no MX record in public DNS'; continue }
+        & $add $d.Domain 'INFO' 'MX' "$($d.Mx -join ', ')$(if ($d.OwnMx) { " (on these servers: $($d.OwnMx -join ', '))" } else { ' (none on these servers - for example Exchange Online Protection or a mail gateway)' })"
+        $served = @{}
+        foreach ($m in $d.OwnMx) {
+            try { $served[$m] = Get-RemoteTlsCertificate -HostName $m -Port 25 -StartTls -TimeoutMs 10000 } catch { & $add $m 'WARN' 'SMTP 25' "no STARTTLS answer: $($_.Exception.Message)" }
+            $recs = Get-PublicTlsa "_25._tcp.$m"
+            if ($null -eq $recs) { & $add $m 'INFO' 'DANE' 'not checked: dns.google and cloudflare-dns.com unreachable'; continue }
+            if (-not $recs.Count) { & $add $m 'INFO' 'DANE' 'no TLSA records (DANE not used)'; continue }
+            $txt = ($recs | ForEach-Object { "$($_.Usage) $($_.Selector) $($_.MatchType) $($_.Data.Substring(0, [Math]::Min(16, $_.Data.Length)))..." }) -join '; '
+            if ($served[$m]) {
+                $okNow = @($recs | Where-Object { Test-TlsaMatch -Record $_ -Leaf $served[$m].Certificate -CaCerts @() }).Count
+                & $add $m $(if ($okNow) { 'OK' } else { 'FAIL' }) 'DANE (now)' $(if ($okNow) { "a TLSA record matches the certificate served on port 25 ($txt)" } else { "NO TLSA record matches the certificate served on port 25 ($($served[$m].Thumbprint)) - DANE senders (including Exchange Online) do not deliver to $m. Records: $txt" })
+            }
+            if ($newHash -and (-not $served[$m] -or $served[$m].Thumbprint -ne $new.Thumbprint)) {
+                $hasNew = @($recs | Where-Object { Test-TlsaMatch -Record $_ -Leaf $new -CaCerts @() }).Count
+                & $add $m $(if ($hasNew) { 'OK' } else { 'FAIL' }) 'DANE (new certificate)' $(if ($hasNew) { 'the new certificate already has a TLSA record' } else { "publish _25._tcp.$m TLSA 3 1 1 $newHash before Step B/C (""Publish TLSA"" does it on Cloudflare)" })
+            }
+        }
+        $sts = @(Get-PublicTxt "_mta-sts.$($d.Domain)" | Where-Object { $_ -match '^v=STSv1' })
+        if (-not $sts) { & $add $d.Domain 'INFO' 'MTA-STS' 'not published ("Create MTA-STS files" prepares it)' }
+        else {
+            try {
+                $pol = Get-MtaStsPolicyText -Domain $d.Domain
+                $mode = if ($pol -match '(?m)^mode:\s*(\S+)') { $Matches[1] } else { '?' }
+                $pat = @([regex]::Matches($pol, '(?m)^mx:\s*(\S+)') | ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() })
+                $uncovered = @($d.Mx | Where-Object { -not (Test-MtaStsMxMatch -Mx $_ -Patterns $pat) })
+                & $add $d.Domain $(if ($uncovered) { if ($mode -eq 'enforce') { 'FAIL' } else { 'WARN' } } else { 'OK' }) 'MTA-STS policy' "mode $mode, mx $($pat -join ', ')$(if ($uncovered) { "; NOT covering $($uncovered -join ', ') - senders $(if ($mode -eq 'enforce') { 'reject' } else { 'report' }) mail to it" })"
+                foreach ($m in $d.OwnMx) {
+                    if (-not $served[$m]) { continue }
+                    $valid = "$($served[$m].PolicyErrors)" -in '', 'None' -and (Test-HostCovered -HostName $m -CertNames @(Get-CertSanNames $served[$m].Certificate))
+                    if (-not $valid) { & $add $m $(if ($mode -eq 'enforce') { 'FAIL' } else { 'WARN' }) 'MTA-STS certificate' "port 25 serves $($served[$m].Subject), which is not a trusted certificate for $m ($($served[$m].PolicyErrors)). MTA-STS senders $(if ($mode -eq 'enforce') { 'do not deliver' } else { 'report failures' }). Run Step C (pin the certificate on Default Frontend)." }
+                }
+            }
+            catch { & $add $d.Domain 'FAIL' 'MTA-STS policy' "the TXT record exists, but https://mta-sts.$($d.Domain)/.well-known/mta-sts.txt failed: $($_.Exception.Message)" }
+        }
+        $rpt = @(Get-PublicTxt "_smtp._tls.$($d.Domain)" | Where-Object { $_ -match '^v=TLSRPTv1' })
+        & $add $d.Domain $(if ($rpt) { 'OK' } else { 'INFO' }) 'TLS-RPT' $(if ($rpt) { $rpt[0] } else { 'not published (daily TLS failure reports from senders)' })
+    }
+    , $rows.ToArray()
+}
+
+function Invoke-MailSecurityCheck {
+    Assert-Exchange
+    Write-Log 'Mail security check (read-only): MX, DANE, MTA-STS, TLS-RPT...'
+    $rows = Get-MailSecurityReport
+    $bad = @(Write-CheckRows -Rows $rows -Title 'Mail security')
+    Show-InfoBox "$(if ($bad) { ($bad | Select-Object -First 12 | ForEach-Object { "$($_.Status) $($_.Server) $($_.Check): $($_.Detail)" }) -join "`n`n" } else { 'No problems found with DANE, MTA-STS and TLS-RPT.' })`n`nAll results are in the log. Nothing was changed." 'Mail security' $(if ($bad) { 'Warning' } else { 'Information' })
+}
+
+function Get-CfTlsaRecords {
+    param([Parameter(Mandatory)]$Zone, [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Token)
+    @((Invoke-CfApi -Path "/zones/$($Zone.id)/dns_records" -Query @{ type = 'TLSA'; name = $Name } -Token $Token).result | Where-Object { $_ })
+}
+
+function Get-DaneTargets {
+    $certNames = @(Get-NamespaceCertNames)
+    @(Get-MailDomains -CertNames $certNames | ForEach-Object { $_.OwnMx } | Select-Object -Unique)
+}
+
+function Invoke-DanePublish {
+    Assert-Exchange
+    $new = Get-NewCertX509
+    if (-not $new) { throw 'Validate the new certificate on tab 2 first: its TLSA record is published before Step B/C.' }
+    $token = try { Get-CfToken } catch { throw 'Enter the Cloudflare API token on tab 1b (needs Zone.DNS edit). Without Cloudflare, publish the records shown by "Check DANE and MTA-STS" at your DNS host.' }
+    $hash = Get-Tlsa311 $new
+    $includeNew = [bool]$script:ui.DaneNewCheck.IsChecked
+    $plan = New-Object System.Collections.Generic.List[object]
+    foreach ($m in Get-DaneTargets) {
+        $name = "_25._tcp.$m"
+        $zone = Find-CfZone -Name $name -Token $token
+        if (-not $zone) { Write-Log "${m}: not a Cloudflare zone for this token - publish $name TLSA 3 1 1 $hash at your DNS host." WARN; continue }
+        $recs = @(Get-CfTlsaRecords -Zone $zone -Name $name -Token $token)
+        if (@($recs | Where-Object { [int]$_.data.usage -eq 3 -and [int]$_.data.selector -eq 1 -and [int]$_.data.matching_type -eq 1 -and "$($_.data.certificate)".ToUpperInvariant() -eq $hash }).Count) { Write-Log "${name}: TLSA 3 1 1 for the new certificate is already published." OK; continue }
+        if (-not $recs -and -not $includeNew) { Write-Log "${name}: no TLSA records - DANE is not used for $m (tick ""Also for MX hosts without DANE"" to start)." ; continue }
+        $dnssec = ''
+        try { $dnssec = "$((Invoke-CfApi -Path "/zones/$($zone.id)/dnssec" -Token $token).result.status)" } catch { }
+        if (-not $recs -and $dnssec -ne 'active') { Write-Log "${name}: DNSSEC is '$dnssec' on $($zone.name) - TLSA records without DNSSEC are ignored. Enable DNSSEC first." WARN; continue }
+        $plan.Add([pscustomobject]@{ Name = $name; Zone = $zone; Existing = $recs.Count })
+    }
+    if (-not $plan.Count) { Write-Log 'Nothing to publish.' OK; return }
+    $msg = "Publish the TLSA record of the NEW certificate ($($new.Thumbprint)) on Cloudflare?`n`n$(($plan | ForEach-Object { "  $($_.Name)  TLSA 3 1 1 $hash   ($($_.Existing) existing record(s) stay)" }) -join "`n")`n`n" +
+    'Existing records are kept, so DANE keeps working for the current certificate. Wait at least the TTL of the existing records (one hour to be safe) before Step B/C. After the swap, "Remove old TLSA records" deletes the records of the old certificate.'
+    if (Test-DryRun) { $msg += "`n`n(DRY RUN - nothing will be changed)" }
+    if (-not (Confirm-Action $msg 'Publish TLSA records')) { Write-Log 'Cancelled.' WARN; return }
+    foreach ($r in $plan) {
+        Invoke-Step "Cloudflare POST /zones/$($r.Zone.id)/dns_records  $($r.Name) TLSA 3 1 1 $hash" {
+            $null = Invoke-CfApi -Path "/zones/$($r.Zone.id)/dns_records" -Method POST -Body @{ type = 'TLSA'; name = $r.Name; ttl = 3600; data = @{ usage = 3; selector = 1; matching_type = 1; certificate = $hash.ToLowerInvariant() } } -Token $token
+            Write-Log "$($r.Name): TLSA 3 1 1 for the new certificate published." OK
+        }
+    }
+    if (-not (Test-DryRun)) { Write-Log "Wait for the TTL of the old records (up to an hour), then run Step B/C. Check: ""Check DANE and MTA-STS"" shows 'the new certificate already has a TLSA record'." }
+}
+
+function Invoke-DaneCleanup {
+    Assert-Exchange
+    $token = try { Get-CfToken } catch { throw 'Enter the Cloudflare API token on tab 1b (needs Zone.DNS edit).' }
+    $plan = New-Object System.Collections.Generic.List[object]
+    foreach ($m in Get-DaneTargets) {
+        $name = "_25._tcp.$m"
+        $served = $null
+        try { $served = Get-RemoteTlsCertificate -HostName $m -Port 25 -StartTls -TimeoutMs 10000 } catch { Write-Log "${m}: no STARTTLS answer - skipped: $($_.Exception.Message)" WARN; continue }
+        $zone = Find-CfZone -Name $name -Token $token
+        if (-not $zone) { continue }
+        $recs = @(Get-CfTlsaRecords -Zone $zone -Name $name -Token $token)
+        $hash = Get-Tlsa311 $served.Certificate
+        $keep = @($hash); $newX = Get-NewCertX509; if ($newX) { $keep += Get-Tlsa311 $newX }   # never the record of the validated new certificate
+        $mine = @($recs | Where-Object { [int]$_.data.usage -eq 3 -and [int]$_.data.selector -eq 1 -and [int]$_.data.matching_type -eq 1 })
+        if (-not @($mine | Where-Object { "$($_.data.certificate)".ToUpperInvariant() -eq $hash }).Count) { Write-Log "${name}: the certificate served on port 25 now ($($served.Thumbprint)) has no 3 1 1 record - nothing is removed (publish it first)." WARN; continue }
+        foreach ($old in @($mine | Where-Object { $keep -notcontains "$($_.data.certificate)".ToUpperInvariant() })) { $plan.Add([pscustomobject]@{ Name = $name; Zone = $zone; Record = $old }) }
+    }
+    if (-not $plan.Count) { Write-Log 'No old TLSA 3 1 1 records to remove.' OK; Show-InfoBox 'No old TLSA 3 1 1 records to remove.' 'Remove old TLSA records'; return }
+    $msg = "Remove these TLSA records? Each MX host already serves a certificate that has its own record. The records of the served and of the validated new certificate, and other record types (2 x x for a CA), stay.`n`n$(($plan | ForEach-Object { "  $($_.Name)  TLSA 3 1 1 $("$($_.Record.data.certificate)".Substring(0, 16))..." }) -join "`n")"
+    if (Test-DryRun) { $msg += "`n`n(DRY RUN - nothing will be changed)" }
+    if (-not (Confirm-Action $msg 'Remove old TLSA records')) { Write-Log 'Cancelled.' WARN; return }
+    foreach ($r in $plan) {
+        Invoke-Step "Cloudflare DELETE /zones/$($r.Zone.id)/dns_records/$($r.Record.id)  ($($r.Name) TLSA 3 1 1 $($r.Record.data.certificate))" {
+            $null = Invoke-CfApi -Path "/zones/$($r.Zone.id)/dns_records/$($r.Record.id)" -Method DELETE -Token $token
+            Write-Log "Rollback: re-create $($r.Name) TLSA 3 1 1 $($r.Record.data.certificate) (TTL $($r.Record.ttl))" CMD
+        }
+    }
+}
+
+function New-MtaStsFiles {
+    Assert-Exchange
+    $rua = $script:ui.MtaStsReportBox.Text.Trim()
+    if ($rua -and $rua -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') { throw "'$rua' is not an e-mail address." }
+    $enforce = [bool]$script:ui.MtaStsEnforceCheck.IsChecked
+    $doms = @(Get-MailDomains -CertNames @(Get-NamespaceCertNames) | Where-Object { $_.Mx })
+    if (-not $doms) { throw 'No accepted domain with a public MX record found.' }
+    $dir = Join-Path (Split-Path $script:LogFile) ('MtaSts_{0:yyyyMMdd_HHmmss}' -f (Get-Date))
+    $id = Get-Date -Format 'yyyyMMddHHmmss'
+    $mode = if ($enforce) { 'enforce' } else { 'testing' }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add("MTA-STS and TLS-RPT for $(($doms | ForEach-Object { $_.Domain }) -join ', ') - created $(Get-Date -Format s) by ExchangeCertTool.")
+    $lines.Add('')
+    foreach ($d in $doms) {
+        $pdir = Join-Path $dir "$($d.Domain)\.well-known"
+        New-Item -ItemType Directory -Path $pdir -Force | Out-Null
+        $mxLines = @($d.Mx | ForEach-Object { if ($_ -like '*.mail.protection.outlook.com') { 'mx: *.mail.protection.outlook.com' } else { "mx: $_" } } | Select-Object -Unique)
+        $policy = (@('version: STSv1', "mode: $mode") + $mxLines + @("max_age: $(if ($enforce) { 604800 } else { 86400 })")) -join "`r`n"
+        [IO.File]::WriteAllText((Join-Path $pdir 'mta-sts.txt'), $policy + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+        $lines.Add("=== $($d.Domain) ===")
+        $lines.Add("1. Host $($d.Domain)\.well-known\mta-sts.txt at https://mta-sts.$($d.Domain)/.well-known/mta-sts.txt")
+        $lines.Add("   (needs a publicly trusted certificate for mta-sts.$($d.Domain); any web server or static hosting works).")
+        $lines.Add('2. DNS records:')
+        $lines.Add("   mta-sts.$($d.Domain)      A/CNAME   -> the web server from step 1")
+        $lines.Add("   _mta-sts.$($d.Domain)     TXT       ""v=STSv1; id=$id""")
+        if ($rua) { $lines.Add("   _smtp._tls.$($d.Domain)   TXT       ""v=TLSRPTv1; rua=mailto:$rua""") }
+        $lines.Add("3. Change the id whenever the policy changes. Start with mode testing; switch to enforce after the TLS-RPT reports are clean.")
+        if ($d.OwnMx) { $lines.Add("   Before enforce: $($d.OwnMx -join ', ') must serve a trusted certificate for that name on port 25 (tab 3 Step C).") }
+        $lines.Add('')
+    }
+    Set-Content -LiteralPath (Join-Path $dir 'README-DNS.txt') -Value $lines -Encoding UTF8
+    Write-Log "MTA-STS files created in $dir (mode $mode). Nothing was published - see README-DNS.txt there." OK
+    foreach ($l in $lines) { Write-Log "  $l" }
+    Show-InfoBox "Created in:`n$dir`n`n$(($lines | Select-Object -First 25) -join "`n")`n`nThese are files only - nothing was published or changed." 'MTA-STS and TLS-RPT'
+}
+
+# ---------------------------------------------------------------------------------------------
+# Hybrid - tab 6: Graph API readiness of the dedicated hybrid app, and a free/busy configuration test.
+# ---------------------------------------------------------------------------------------------
+function Get-GraphFlowStatus {
+    $hy = Get-HybridAppStatus -Full
+    $rows = New-Object System.Collections.Generic.List[object]
+    $add = { param($Where, $Status, $Check, $Detail) $rows.Add([pscustomobject]@{ Server = $Where; Status = $Status; Check = $Check; Detail = $Detail }) }
+    $on = $null
+    try {
+        $on = [bool]@(Get-SettingOverride -ErrorAction Stop | Where-Object { "$($_.ComponentName)" -eq 'SettingOverride' -and "$($_.SectionName)" -eq 'RouteThroughMSGraph' -and (@($_.Parameters | ForEach-Object { "$_" }) -match '^\s*Enabled\s*=\s*true\s*$') }).Count
+    }
+    catch { }
+    & $add '(org)' $(if ($hy.Verdict -eq 'Dedicated') { 'OK' } else { 'FAIL' }) 'Dedicated hybrid app' "$($hy.Summary)$(if ($hy.Verdict -ne 'Dedicated') { ' The Graph flow needs it: "Set up dedicated hybrid app" on tab 1.' })"
+    foreach ($b in $hy.Builds) {
+        $v = if ($b.Build) { [version]$b.Build } else { $null }
+        $ok = $v -and $v.Major -eq 15 -and $v.Minor -eq 2 -and ($v.Build -gt 2562 -or ($v.Build -eq 2562 -and $v.Revision -ge 41))
+        & $add $b.Server $(if ($ok) { 'OK' } elseif ($null -eq $v) { 'WARN' } else { 'FAIL' }) 'Build for Graph' $(if ($ok) { "$($b.Build)" } elseif ($null -eq $v) { "unknown ($($b.Error))" } else { "$($b.Build) - the Graph flow needs Exchange SE with the May 2026 Hotfix Update (15.2.2562.41) or later; this server keeps using EWS" })
+    }
+    $clouds = @()
+    try { $clouds = @(Get-AuthServer -ErrorAction Stop | Where-Object { "$($_.Name)" -like '*evoSTS*' } | ForEach-Object { try { ([uri]"$($_.AuthMetadataUrl)").Host } catch { '' } }) } catch { }
+    $nonGlobal = @($clouds | Where-Object { $_ -and $_ -notin 'login.windows.net', 'login.microsoftonline.com', 'accounts.accesscontrol.windows.net' })
+    & $add '(org)' $(if ($nonGlobal) { 'FAIL' } else { 'OK' }) 'Cloud' $(if ($nonGlobal) { "Not Microsoft 365 Global ($($nonGlobal -join ', ')): the Graph flow is not supported there yet. Do not enable it." } else { 'Microsoft 365 Global' })
+    & $add '(org)' 'INFO' 'Setting override RouteThroughMSGraph' $(if ($on) { 'Enabled=true: the Graph flow is ON' } elseif ($null -eq $on) { 'could not be read' } else { 'not set: the Graph flow is off (EWS is used)' })
+    & $add '(org)' 'INFO' 'Features' 'With the Graph flow: free/busy and profile photos via Graph; MailTips partly (automatic replies only); archive in the cloud stays on EWS. Keep the EWS permission if you use those.'
+    $ready = $hy.Verdict -eq 'Dedicated' -and -not $nonGlobal -and -not @($rows | Where-Object { $_.Check -eq 'Build for Graph' -and $_.Status -eq 'FAIL' })
+    [pscustomobject]@{ Rows = $rows.ToArray(); Enabled = [bool]$on; Ready = $ready; Hybrid = $hy }
+}
+
+function Invoke-GraphCheck {
+    Assert-Exchange
+    Write-Log 'Graph API readiness of the hybrid app (read-only)...'
+    $g = Get-GraphFlowStatus
+    $bad = @(Write-CheckRows -Rows $g.Rows -Title 'Graph API flow')
+    $head = if ($g.Enabled) { 'The Graph API flow is enabled.' } elseif ($g.Ready) { 'Ready for the Graph API flow. "Enable Graph API flow" adds the Graph permissions and the setting override with Microsoft''s script.' } else { 'Not ready for the Graph API flow:' }
+    Show-InfoBox "$head`n`n$(($g.Rows | Where-Object { $_.Status -ne 'INFO' -or $_.Check -like 'Setting*' } | ForEach-Object { "$($_.Status) $($_.Server) $($_.Check): $($_.Detail)" }) -join "`n")`n`nNothing was changed." 'Graph API flow' $(if ($bad) { 'Warning' } else { 'Information' })
+}
+
+function Invoke-GraphEnable {
+    Assert-Exchange
+    $g = Get-GraphFlowStatus
+    Write-CheckRows -Rows $g.Rows -Title 'Graph API flow' | Out-Null
+    if ($g.Enabled) { Show-InfoBox 'The Graph API flow is already enabled. Nothing to do.' 'Enable Graph API flow'; return }
+    if (-not $g.Ready) { throw "Not ready for the Graph API flow: $(($g.Rows | Where-Object Status -eq 'FAIL' | ForEach-Object { "$($_.Server) $($_.Check): $($_.Detail)" }) -join ' | ')" }
+    $blockers = @(Get-AllInOneBlockers)
+    if ($blockers) { throw "Microsoft's script cannot run here: $($blockers -join ' ') Run it on an updated Exchange SE mailbox server with internet access: .\ConfigureExchangeHybridApplication.ps1 -FullyConfigureExchangeHybridApplication" }
+    $msg = "Enable the Graph API flow for hybrid features?`n`nThe tool runs Microsoft's ConfigureExchangeHybridApplication.ps1 -FullyConfigureExchangeHybridApplication again in a new Exchange Management Shell window (signature-checked). It reuses the existing app; answer YES when it asks about Graph API permissions (MailboxSettings.Read, MailTips.ReadBasic.All, Calendars.Read, ProfilePhoto.Read.All with admin consent) and confirm the setting override RouteThroughMSGraph.`n`nSign in as a Global Administrator or Application Administrator. The EWS permission stays (archive and MailTips still need it). Up to 60 minutes until Exchange uses it; then ""Test free/busy setup""."
+    if (Test-DryRun) { $msg += "`n`n(DRY RUN - nothing will be downloaded or run)" }
+    if (-not (Confirm-Action $msg 'Enable Graph API flow')) { Write-Log 'Cancelled.' WARN; return }
+    if (Test-DryRun) { Write-Log '[DRY RUN] (new Exchange Management Shell window) .\ConfigureExchangeHybridApplication.ps1 -FullyConfigureExchangeHybridApplication  (answer Yes to Graph API permissions)' CMD; return }
+    Start-HybridAppScriptWindow -Arguments '-FullyConfigureExchangeHybridApplication' -Title 'Enable the Graph API flow' -Ems
+    Write-Log 'Answer Yes to the Graph API permissions in the new window. Afterwards "Check Graph API readiness" shows the setting override.' OK
+}
+
+function Get-FreeBusyReport {
+    $rows = New-Object System.Collections.Generic.List[object]
+    $add = { param($Where, $Status, $Check, $Detail) $rows.Add([pscustomobject]@{ Server = $Where; Status = $Status; Check = $Check; Detail = $Detail }) }
+    $hy = Get-HybridAppStatus -Full
+    & $add 'on-premises' $(if ($hy.Verdict -eq 'Dedicated' -and -not $hy.Problems.Count) { 'OK' } elseif ($hy.Verdict -in 'NotHybrid', 'NoOAuth') { 'INFO' } else { 'FAIL' }) 'Hybrid app / OAuth' "$($hy.Summary)$(if ($hy.Test) { " Live test: $($hy.Test)" })"
+    $iocs = @()
+    try { $iocs = @(Get-IntraOrganizationConnector -ErrorAction Stop) } catch { & $add 'on-premises' 'WARN' 'IntraOrganizationConnector' "could not be read: $($_.Exception.Message)" }
+    $cloudIoc = @($iocs | Where-Object { @($_.TargetAddressDomains | ForEach-Object { "$_" }) -match '\.mail\.onmicrosoft\.com$' })
+    if (-not $cloudIoc) { & $add 'on-premises' 'FAIL' 'IntraOrganizationConnector' 'none for <tenant>.mail.onmicrosoft.com: on-premises users cannot look up cloud free/busy with OAuth. Run the Hybrid Configuration Wizard (OAuth).' }
+    foreach ($c in $cloudIoc) {
+        $ep = "$($c.DiscoveryEndpoint)"
+        $reach = if ($ep) { Test-HttpsReachable -Url $ep } else { $false }
+        & $add 'on-premises' $(if ("$($c.Enabled)" -eq 'True' -and $reach) { 'OK' } else { 'FAIL' }) "IOC $($c.Name)" "Enabled $($c.Enabled); domains $(@($c.TargetAddressDomains) -join ', '); discovery $ep $(if ($reach) { '(reachable)' } else { '(NOT reachable from this server)' })"
+    }
+    try {
+        foreach ($o in @(Get-OrganizationRelationship -ErrorAction Stop | Where-Object { @($_.DomainNames | ForEach-Object { "$_" }) -match '\.mail\.onmicrosoft\.com$' })) {
+            & $add 'on-premises' $(if ("$($o.Enabled)" -eq 'True' -and "$($o.FreeBusyAccessEnabled)" -eq 'True') { 'OK' } else { 'WARN' }) "Organization relationship $($o.Name)" "Enabled $($o.Enabled); free/busy $($o.FreeBusyAccessEnabled) ($($o.FreeBusyAccessLevel)); TargetSharingEpr $(if ("$($o.TargetSharingEpr)") { $o.TargetSharingEpr } else { '(not set)' })"
+        }
+    }
+    catch { }
+    $ews = @()
+    foreach ($s in @(Get-SelectedServers)) { try { $ews += @(Get-WebServicesVirtualDirectory -Server $s -ADPropertiesOnly -ErrorAction Stop | ForEach-Object { "$($_.ExternalUrl)" } | Where-Object { $_ }) } catch { } }
+    $ews = @($ews | Select-Object -Unique)
+    if (-not $ews) { & $add 'on-premises' 'FAIL' 'EWS ExternalUrl' 'not set on the selected servers: Exchange Online cannot reach on-premises mailboxes for free/busy ("Fix URLs" with "fill empty external").' }
+    foreach ($u in $ews) {
+        $h = ([uri]$u).Host
+        $pub = @(Resolve-PublicName -Name $h -Type A | Where-Object { $_.Type -eq 'A' })
+        & $add 'on-premises' $(if ($pub) { 'OK' } else { 'FAIL' }) 'EWS ExternalUrl' "$u - $(if ($pub) { "public DNS $(@($pub | ForEach-Object { $_.IPAddress }) -join ', ')" } else { 'NOT in public DNS: Exchange Online cannot reach it' })"
+    }
+    if (Test-ExoConnected) {
+        try {
+            foreach ($c in @(Invoke-Exo 'Get' 'IntraOrganizationConnector')) {
+                & $add 'Exchange Online' $(if ("$($c.Enabled)" -eq 'True') { 'OK' } else { 'FAIL' }) "IOC $($c.Name)" "Enabled $($c.Enabled); domains $(@($c.TargetAddressDomains) -join ', '); discovery $($c.DiscoveryEndpoint)"
+            }
+            $mb = @(Invoke-Exo 'Get' 'Mailbox' @{ ResultSize = 1; RecipientTypeDetails = 'UserMailbox' })[0]
+            if ($mb -and $ews) {
+                $r = Invoke-Exo 'Test' 'OAuthConnectivity' @{ Service = 'EWS'; TargetUri = $ews[0]; Mailbox = "$($mb.PrimarySmtpAddress)" }
+                & $add 'Exchange Online' $(if ("$($r.ResultType)" -eq 'Success') { 'OK' } else { 'FAIL' }) 'OAuth to on-premises' "Test-OAuthConnectivity from Exchange Online to $($ews[0]) as $($mb.PrimarySmtpAddress): $($r.ResultType)"
+            }
+        }
+        catch { & $add 'Exchange Online' 'WARN' 'Exchange Online side' "could not be checked: $($_.Exception.Message)" }
+    }
+    else { & $add 'Exchange Online' 'INFO' 'Exchange Online side' 'not checked: sign in first with "Check Exchange Online connectors" on tab 3, then run this again.' }
+    , $rows.ToArray()
+}
+
+function Invoke-FreeBusyTest {
+    Assert-Exchange
+    Write-Log 'Free/busy configuration test (read-only)...'
+    $rows = Get-FreeBusyReport
+    $bad = @(Write-CheckRows -Rows $rows -Title 'Free/busy (hybrid)')
+    Show-InfoBox "$(if ($bad) { ($bad | ForEach-Object { "$($_.Status) $($_.Server) $($_.Check): $($_.Detail)" }) -join "`n`n" } else { 'The hybrid free/busy configuration looks fine.' })`n`nThis checks the configuration and OAuth; it does not look up a calendar. All results are in the log. Nothing was changed." 'Free/busy test' $(if ($bad) { 'Warning' } else { 'Information' })
+}
+
+# ---------------------------------------------------------------------------------------------
 # Tool settings (%LOCALAPPDATA%\ExchangeCertTool\settings.json) and self-update from GitHub releases - tab 6
 # The update is downloaded from the latest release, checked against the release's SHA-256 file, parsed, its
 # version string checked and - if this copy is Authenticode-signed - its signature and signer compared.
@@ -5124,7 +5464,33 @@ function Invoke-UnattendedRenewal {
                 </WrapPanel>
               </StackPanel>
             </GroupBox>
-            <!--TOOLS-MORE-->
+            <GroupBox Header="Mail security: DANE, MTA-STS, TLS-RPT" Padding="6" Margin="0,0,0,8">
+              <StackPanel>
+                <TextBlock TextWrapping="Wrap" Text="For each accepted domain: MX hosts, TLSA records of the MX hosts on these servers (current and new certificate), the MTA-STS policy and TLS-RPT. TLSA records are published and removed through the Cloudflare token from tab 1b."/>
+                <CheckBox x:Name="DaneNewCheck" Content="Publish TLSA also for MX hosts without DANE (starts using DANE; needs DNSSEC)" Margin="0,6,0,0"/>
+                <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                  <TextBlock Text="TLS-RPT reports to:" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                  <TextBox x:Name="MtaStsReportBox" Width="260"/>
+                  <CheckBox x:Name="MtaStsEnforceCheck" Content="MTA-STS mode enforce (default: testing)" VerticalAlignment="Center" Margin="12,0,0,0"/>
+                </StackPanel>
+                <WrapPanel Margin="0,6,0,0">
+                  <Button x:Name="MailSecCheckButton" Content="Check DANE and MTA-STS" Margin="0,0,8,6"/>
+                  <Button x:Name="DanePublishButton" Content="Publish TLSA for the new certificate (Cloudflare)..." Margin="0,0,8,6"/>
+                  <Button x:Name="DaneCleanupButton" Content="Remove old TLSA records (Cloudflare)..." Margin="0,0,8,6"/>
+                  <Button x:Name="MtaStsCreateButton" Content="Create MTA-STS / TLS-RPT files" Margin="0,0,8,6"/>
+                </WrapPanel>
+              </StackPanel>
+            </GroupBox>
+            <GroupBox Header="Hybrid: Graph API flow and free/busy" Padding="6" Margin="0,0,0,8">
+              <StackPanel>
+                <TextBlock TextWrapping="Wrap" Text="Graph API flow (Exchange SE May 2026 HU+): needs the dedicated hybrid app, all servers on 15.2.2562.41+, Microsoft 365 Global. Free/busy test: hybrid app and OAuth, IntraOrganizationConnector, organization relationship, EWS ExternalUrl in public DNS, and - when signed in to Exchange Online on tab 3 - the cloud side."/>
+                <WrapPanel Margin="0,6,0,0">
+                  <Button x:Name="GraphCheckButton" Content="Check Graph API readiness" Margin="0,0,8,0"/>
+                  <Button x:Name="GraphEnableButton" Content="Enable Graph API flow..." Margin="0,0,8,0"/>
+                  <Button x:Name="FreeBusyButton" Content="Test free/busy setup"/>
+                </WrapPanel>
+              </StackPanel>
+            </GroupBox>
             <GroupBox Header="Tool updates" Padding="6" Margin="0,0,0,8">
               <StackPanel>
                 <TextBlock x:Name="ToolVersionText" TextWrapping="Wrap"/>
@@ -5159,7 +5525,7 @@ function New-MainWindow {
 }
 
 $script:ActionButtons = 'ReloadServersButton', 'RefreshButton', 'BrowseButton', 'ValidateButton', 'LoadAcmeButton', 'UseInstalledButton', 'RefreshInstalledButton', 'ImportButton', 'EnableButton', 'ConnectorPreviewButton', 'ConnectorUpdateButton', 'VerifyButton', 'LoadOldButton', 'RemoveButton',
-'AuthRenewButton', 'CsrCreateButton', 'CsrCompleteButton', 'RollbackButton', 'EdgePackageButton', 'HaproxyPackageButton', 'AuthUploadButton', 'HybridAppCheckButton', 'HybridAppSetupButton', 'ReportRunButton', 'ReportTaskButton', 'UpdateCheckButton', 'UrlCheckButton', 'UrlFixButton', 'SecurityCheckButton', 'HealthCheckerButton', 'AsaCheckButton', 'AsaRollButton', 'ExoCheckButton', 'ExoUpdateButton', 'LeTaskCreateButton', 'LeTaskTestButton', 'RestartButton',
+'AuthRenewButton', 'CsrCreateButton', 'CsrCompleteButton', 'RollbackButton', 'EdgePackageButton', 'HaproxyPackageButton', 'AuthUploadButton', 'HybridAppCheckButton', 'HybridAppSetupButton', 'ReportRunButton', 'ReportTaskButton', 'UpdateCheckButton', 'UrlCheckButton', 'UrlFixButton', 'SecurityCheckButton', 'HealthCheckerButton', 'AsaCheckButton', 'AsaRollButton', 'MailSecCheckButton', 'DanePublishButton', 'DaneCleanupButton', 'MtaStsCreateButton', 'GraphCheckButton', 'GraphEnableButton', 'FreeBusyButton', 'ExoCheckButton', 'ExoUpdateButton', 'LeTaskCreateButton', 'LeTaskTestButton', 'RestartButton',
 'LeInstallModuleButton', 'LeRecheckModuleButton', 'LeZeroSslEabButton', 'LeCfTestButton', 'LeFillCertButton', 'LeFillNamesButton', 'LePluginParamsButton', 'LeTestHttpButton', 'LeRequestButton', 'LeCheckDnsButton', 'LeContinueButton', 'LeCleanupButton'
 
 function Invoke-UiAction {
@@ -5227,6 +5593,13 @@ function Register-UiEvents {
     $ui.HealthCheckerButton.Add_Click({ Invoke-UiAction 'Health Checker' { Start-HealthChecker } })
     $ui.AsaCheckButton.Add_Click({ Invoke-UiAction 'Check ASA' { Invoke-AsaCheck } })
     $ui.AsaRollButton.Add_Click({ Invoke-UiAction 'Roll ASA credential' { Invoke-AsaRoll } })
+    $ui.MailSecCheckButton.Add_Click({ Invoke-UiAction 'Mail security check' { Invoke-MailSecurityCheck } })
+    $ui.DanePublishButton.Add_Click({ Invoke-UiAction 'Publish TLSA' { Invoke-DanePublish } })
+    $ui.DaneCleanupButton.Add_Click({ Invoke-UiAction 'Remove old TLSA records' { Invoke-DaneCleanup } })
+    $ui.MtaStsCreateButton.Add_Click({ Invoke-UiAction 'MTA-STS files' { New-MtaStsFiles } })
+    $ui.GraphCheckButton.Add_Click({ Invoke-UiAction 'Graph API readiness' { Invoke-GraphCheck } })
+    $ui.GraphEnableButton.Add_Click({ Invoke-UiAction 'Enable Graph API flow' { Invoke-GraphEnable } })
+    $ui.FreeBusyButton.Add_Click({ Invoke-UiAction 'Free/busy test' { Invoke-FreeBusyTest } })
     $ts = Get-ToolSettings
     $ui.ToolVersionText.Text = "This is ExchangeCertTool $($script:ToolVersion) ($($script:ToolPath)). Updates come from the GitHub releases of $($script:UpdateRepo)."
     $ui.UpdateAtStartCheck.IsChecked = [bool]$ts.CheckUpdates

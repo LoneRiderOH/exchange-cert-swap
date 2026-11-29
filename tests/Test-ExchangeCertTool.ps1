@@ -1127,6 +1127,146 @@ Remove-Item function:Start-Process, function:Show-InfoBox, function:Resolve-DnsN
 $script:ui.DryRunCheck.IsChecked = $true; Reset-MockOrg
 
 # ---------------------------------------------------------------------------------------------
+# Mail security: DANE (Cloudflare mocked), MTA-STS, TLS-RPT
+# ---------------------------------------------------------------------------------------------
+Reset-MockOrg; Reset-Validation; Update-ServerList; Update-Inventory
+function New-TestCert([string]$Name) {
+    $k = [System.Security.Cryptography.RSA]::Create(2048)
+    $rq = New-Object System.Security.Cryptography.X509Certificates.CertificateRequest("CN=$Name", $k, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+    $sb = New-Object System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder; $sb.AddDnsName($Name); $sb.AddDnsName('autodiscover.contoso.com'); $rq.CertificateExtensions.Add($sb.Build())
+    $c = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 (, $rq.CreateSelfSigned([DateTimeOffset]::Now, [DateTimeOffset]::Now.AddDays(90)).RawData)
+    $k.Dispose(); $c }
+$oldX = New-TestCert 'mail.contoso.com'; $newX = New-TestCert 'mail.contoso.com'
+$oldH = Get-Tlsa311 $oldX; $newH = Get-Tlsa311 $newX
+$script:State.Validated = $true; $script:State.NewCert = $newX; $script:State.NewThumb = $newX.Thumbprint; $script:State.NewNames = @('mail.contoso.com', 'autodiscover.contoso.com')
+$origRpn = ${function:Resolve-PublicName}; $origRtc = ${function:Get-RemoteTlsCertificate}
+function Resolve-PublicName { param($Name, $Type) switch ("$Name|$Type") {
+    'contoso.com|MX' { [pscustomobject]@{ Type = 'MX'; NameExchange = 'mail.contoso.com'; Preference = 10 } }
+    'fabrikam.com|MX' { [pscustomobject]@{ Type = 'MX'; NameExchange = 'contoso-com.mail.protection.outlook.com'; Preference = 0 } }
+    '_mta-sts.contoso.com|TXT' { [pscustomobject]@{ Type = 'TXT'; Strings = @('v=STSv1; id=20260101') } }
+    '_smtp._tls.contoso.com|TXT' { [pscustomobject]@{ Type = 'TXT'; Strings = @('v=TLSRPTv1; rua=mailto:tls@contoso.com') } }
+    'mail.contoso.com|A' { [pscustomobject]@{ Type = 'A'; IPAddress = '203.0.113.10' } } } }
+$global:Served = $oldX; $global:PolErr = 'None'
+function Get-RemoteTlsCertificate { param($HostName, $Port, $SniName, [switch]$StartTls, $TimeoutMs) [pscustomobject]@{ Thumbprint = $global:Served.Thumbprint; Subject = $global:Served.Subject; NotAfter = $global:Served.NotAfter; Certificate = $global:Served; PolicyErrors = $global:PolErr } }
+$global:Policy = "version: STSv1`r`nmode: enforce`r`nmx: mail.contoso.com`r`nmax_age: 604800`r`n"
+function Get-MtaStsPolicyText { param($Domain) $global:Policy }
+$script:MockTlsa['_25._tcp.mail.contoso.com'] = @(ConvertFrom-TlsaData "3 1 1 $oldH")
+$rows = Get-MailSecurityReport
+$rr = { param($w, $c) @($rows | Where-Object { $_.Server -eq $w -and $_.Check -eq $c })[0] }
+Assert-That 'DANE: record matches the certificate served now -> OK; new certificate without a record -> FAIL with the 3 1 1 record to publish' ((& $rr 'mail.contoso.com' 'DANE (now)').Status -eq 'OK' -and (& $rr 'mail.contoso.com' 'DANE (new certificate)').Status -eq 'FAIL' -and (& $rr 'mail.contoso.com' 'DANE (new certificate)').Detail -match "TLSA 3 1 1 $newH")
+Assert-That 'MTA-STS: enforce policy covering the MX -> OK; TLS-RPT published -> OK; domain without policy -> INFO; EOP MX not treated as own' ((& $rr 'contoso.com' 'MTA-STS policy').Status -eq 'OK' -and (& $rr 'contoso.com' 'TLS-RPT').Status -eq 'OK' -and (& $rr 'fabrikam.com' 'MTA-STS').Status -eq 'INFO' -and (& $rr 'fabrikam.com' 'MX').Detail -match 'none on these servers')
+$global:PolErr = 'RemoteCertificateNameMismatch'; $global:Policy = "version: STSv1`r`nmode: enforce`r`nmx: mx1.contoso.com`r`nmax_age: 604800`r`n"
+$rows = Get-MailSecurityReport
+Assert-That 'MTA-STS enforce: MX not in the policy and port 25 certificate not trusted for the MX name -> FAIL' ((& $rr 'contoso.com' 'MTA-STS policy').Status -eq 'FAIL' -and (& $rr 'mail.contoso.com' 'MTA-STS certificate').Status -eq 'FAIL')
+$global:PolErr = 'None'
+Assert-That 'MTA-STS mx patterns: *.domain covers one label only' ((Test-MtaStsMxMatch -Mx 'a.mail.protection.outlook.com' -Patterns @('*.mail.protection.outlook.com')) -and -not (Test-MtaStsMxMatch -Mx 'a.b.mail.protection.outlook.com' -Patterns @('*.mail.protection.outlook.com')))
+
+$global:CfRecs = New-Object System.Collections.Generic.List[object]
+$global:CfRecs.Add([pscustomobject]@{ id = 'r-old'; name = '_25._tcp.mail.contoso.com'; ttl = 3600; data = [pscustomobject]@{ usage = 3; selector = 1; matching_type = 1; certificate = $oldH.ToLower() } })
+$global:CfRecs.Add([pscustomobject]@{ id = 'r-ca'; name = '_25._tcp.mail.contoso.com'; ttl = 3600; data = [pscustomobject]@{ usage = 2; selector = 1; matching_type = 1; certificate = 'ABCD' } })
+$global:CfCalls = New-Object System.Collections.Generic.List[string]
+function Invoke-CfApi { param($Path, $Method = 'GET', $Query, $Body, $Token)
+    if ($Method -ne 'GET') { $global:CfCalls.Add("$Method $Path") }
+    if ($Path -eq '/zones') { if ($Query.name -eq 'contoso.com') { return [pscustomobject]@{ result = @([pscustomobject]@{ id = 'z1'; name = 'contoso.com' }) } } else { return [pscustomobject]@{ result = @() } } }
+    if ($Path -like '*/dnssec') { return [pscustomobject]@{ result = [pscustomobject]@{ status = 'active' } } }
+    if ($Path -eq '/zones/z1/dns_records' -and $Method -eq 'GET') { return [pscustomobject]@{ result = @($global:CfRecs | Where-Object { $_.name -eq $Query.name }) } }
+    if ($Method -eq 'POST') { $global:CfRecs.Add([pscustomobject]@{ id = 'r-new'; name = $Body.name; ttl = $Body.ttl; data = [pscustomobject]$Body.data }); return [pscustomobject]@{ success = $true } }
+    if ($Method -eq 'DELETE') { $id = Split-Path $Path -Leaf; $global:CfRecs.Remove(@($global:CfRecs | Where-Object id -eq $id)[0]) | Out-Null; return [pscustomobject]@{ success = $true } } }
+$script:ui.LeCfTokenBox.Password = 'test-token'
+$script:ui.DryRunCheck.IsChecked = $true; $mark = (& $logText).Length
+Invoke-DanePublish
+Assert-That 'Publish TLSA (dry run): logged, nothing sent to Cloudflare' ($global:CfCalls.Count -eq 0 -and (& $logText).Substring($mark) -match "\[DRY RUN\] Cloudflare POST /zones/z1/dns_records  _25\._tcp\.mail\.contoso\.com TLSA 3 1 1 $newH")
+$script:ui.DryRunCheck.IsChecked = $false
+Invoke-DanePublish
+$pub = @($global:CfRecs | Where-Object id -eq 'r-new')
+Assert-That 'Publish TLSA: 3 1 1 record of the new certificate added, existing records kept' ($global:CfCalls.Count -eq 1 -and $pub.Count -eq 1 -and $pub[0].data.certificate -eq $newH.ToLower() -and $global:CfRecs.Count -eq 3)
+$global:CfCalls.Clear(); Invoke-DanePublish
+Assert-That 'Publish TLSA again: already published -> nothing sent' ($global:CfCalls.Count -eq 0)
+$global:Shown = $null
+function Show-InfoBox { param($Message, $Title, $Icon) $global:Shown = @{ Message = $Message; Icon = $Icon; Title = $Title } }
+Invoke-DaneCleanup
+Assert-That 'Remove old TLSA before the swap: the records of the served and the new certificate are both kept' ($global:CfCalls.Count -eq 0 -and $global:CfRecs.Count -eq 3)
+$global:Served = $newX
+Invoke-DaneCleanup
+Assert-That 'Remove old TLSA after the swap: only the old 3 1 1 record is deleted, the CA record (2 1 1) stays, rollback logged' ($global:CfCalls.Count -eq 1 -and $global:CfCalls[0] -eq 'DELETE /zones/z1/dns_records/r-old' -and @($global:CfRecs | Where-Object id -eq 'r-ca').Count -eq 1 -and (& $logText) -match "Rollback: re-create _25\._tcp\.mail\.contoso\.com TLSA 3 1 1 $($oldH.ToLower())")
+$global:Served = $oldX; $global:CfCalls.Clear()
+Invoke-DaneCleanup
+Assert-That 'Remove old TLSA: the served certificate has no record -> nothing removed' ($global:CfCalls.Count -eq 0)
+
+$script:ui.MtaStsReportBox.Text = 'tls-reports@contoso.com'; $script:ui.MtaStsEnforceCheck.IsChecked = $false
+New-MtaStsFiles
+$md = Get-ChildItem -LiteralPath $tmp -Directory -Filter 'MtaSts_*' | Select-Object -First 1
+$polC = [IO.File]::ReadAllText((Join-Path $md.FullName 'contoso.com\.well-known\mta-sts.txt')); $polF = [IO.File]::ReadAllText((Join-Path $md.FullName 'fabrikam.com\.well-known\mta-sts.txt'))
+$readme = Get-Content -LiteralPath (Join-Path $md.FullName 'README-DNS.txt') -Raw
+Assert-That 'MTA-STS files: policy per domain with CRLF, mode testing, MX lines (EOP as *.mail.protection.outlook.com), DNS records with TLS-RPT' ($polC -eq "version: STSv1`r`nmode: testing`r`nmx: mail.contoso.com`r`nmax_age: 86400`r`n" -and $polF -match 'mx: \*\.mail\.protection\.outlook\.com' -and $readme -match '_mta-sts\.contoso\.com\s+TXT\s+"v=STSv1; id=\d{14}"' -and $readme -match '_smtp\._tls\.fabrikam\.com\s+TXT\s+"v=TLSRPTv1; rua=mailto:tls-reports@contoso\.com"')
+$script:ui.LeCfTokenBox.Password = ''
+Remove-Item function:Invoke-CfApi, function:Get-MtaStsPolicyText
+Set-Item function:Resolve-PublicName $origRpn; Set-Item function:Get-RemoteTlsCertificate $origRtc
+$script:MockTlsa = @{}
+
+# ---------------------------------------------------------------------------------------------
+# Graph API flow readiness and free/busy test
+# ---------------------------------------------------------------------------------------------
+$script:ui.DryRunCheck.IsChecked = $true; Reset-MockOrg; Update-ServerList; Update-Inventory
+$global:Evo = @([pscustomobject]@{ Name = 'EvoSts - 1234'; Realm = 'tenant-guid'; ApplicationIdentifier = $appId; AuthMetadataUrl = 'https://login.windows.net/tenant-guid/federationmetadata/2007-06/federationmetadata.xml' })
+$global:Ovr = @([pscustomobject]@{ Name = 'EnableExchangeHybrid3PAppFeature'; ComponentName = 'Global'; SectionName = 'ExchangeOnpremAsThirdPartyAppId'; Parameters = @('Enabled=true'); Server = $null })
+$global:OAuth = [pscustomobject]@{ ResultType = 'Success'; Detail = [pscustomobject]@{ FullId = "L:$appId-AS:x" } }
+$global:FileBuilds = @{ EX01 = '15.2.2562.41'; EX02 = '15.2.2562.17' }
+function Get-ExchangeFileBuild { param($Server) [version]$global:FileBuilds[$Server] }
+function Get-AllInOneBlockers { }
+$g = Get-GraphFlowStatus
+Assert-That 'Graph: a server below 15.2.2562.41 -> not ready (FAIL for EX02 only)' (-not $g.Ready -and @($g.Rows | Where-Object { $_.Check -eq 'Build for Graph' -and $_.Status -eq 'FAIL' }).Count -eq 1 -and @($g.Rows | Where-Object { $_.Server -eq 'EX02' -and $_.Status -eq 'FAIL' }).Count -eq 1)
+$e = $null; try { Invoke-GraphEnable } catch { $e = $_.Exception.Message }
+Assert-That 'Enable Graph flow while not ready: refused' ($e -match 'Not ready for the Graph API flow' -and $e -match 'EX02')
+$global:FileBuilds.EX02 = '15.2.2562.45'
+$g = Get-GraphFlowStatus
+Assert-That 'Graph: dedicated app + all servers 15.2.2562.41+ + Global cloud -> ready, not yet enabled' ($g.Ready -and -not $g.Enabled)
+$savedExPath = $env:ExchangeInstallPath; $env:ExchangeInstallPath = 'C:\Program Files\Microsoft\Exchange Server\V15\'
+$global:Started = New-Object System.Collections.Generic.List[object]
+function Start-Process { param($FilePath, $ArgumentList) $Started.Add(@{ File = $FilePath; Args = $ArgumentList }) }
+$origGetScript = ${function:Get-HybridAppScript}
+function Get-HybridAppScript { Join-Path $tmp 'hybridapp\ConfigureExchangeHybridApplication.ps1' }
+$mark = (& $logText).Length
+Invoke-GraphEnable
+Assert-That 'Enable Graph flow (dry run): logged, nothing started' ($Started.Count -eq 0 -and (& $logText).Substring($mark) -match '\[DRY RUN\] .*-FullyConfigureExchangeHybridApplication')
+$script:ui.DryRunCheck.IsChecked = $false
+Invoke-GraphEnable
+$cmd = if ($Started.Count) { [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(@($Started[-1].Args)[-1])) } else { '' }
+Assert-That 'Enable Graph flow: Microsoft''s all-in-one script in a new EMS window' ($Started.Count -eq 1 -and $cmd -match 'Connect-ExchangeServer' -and $cmd -match '-FullyConfigureExchangeHybridApplication')
+$global:Ovr += [pscustomobject]@{ Name = 'EnableRouteThroughMSGraphFeature'; ComponentName = 'SettingOverride'; SectionName = 'RouteThroughMSGraph'; Parameters = @('Enabled=true'); Server = $null }
+$Started.Clear(); $global:Shown = $null
+Invoke-GraphEnable
+Assert-That 'Graph flow already enabled: nothing started' ($Started.Count -eq 0 -and $global:Shown.Message -match 'already enabled' -and (Get-GraphFlowStatus).Enabled)
+$global:Evo[0].AuthMetadataUrl = 'https://login.chinacloudapi.cn/tenant-guid/federationmetadata/2007-06/federationmetadata.xml'
+Assert-That 'Graph: 21Vianet cloud -> not ready' (-not (Get-GraphFlowStatus).Ready)
+$global:Evo[0].AuthMetadataUrl = 'https://login.windows.net/tenant-guid/federationmetadata/2007-06/federationmetadata.xml'
+
+$global:Ioc = @([pscustomobject]@{ Name = 'HybridIOC - 1234'; Enabled = $true; TargetAddressDomains = @('contoso.mail.onmicrosoft.com'); DiscoveryEndpoint = 'https://autodiscover-s.outlook.com/autodiscover/autodiscover.svc' })
+function global:Get-IntraOrganizationConnector { [CmdletBinding()] param() $global:Ioc }
+function global:Get-OrganizationRelationship { [CmdletBinding()] param() [pscustomobject]@{ Name = 'O365 to On-premises - 1234'; Enabled = $true; DomainNames = @('contoso.mail.onmicrosoft.com'); FreeBusyAccessEnabled = $true; FreeBusyAccessLevel = 'LimitedDetails'; TargetSharingEpr = $null } }
+function Test-HttpsReachable { param($Url) $true }
+$origRpn2 = ${function:Resolve-PublicName}; $origExoOn = ${function:Test-ExoConnected}
+function Resolve-PublicName { param($Name, $Type) if ("$Name|$Type" -eq 'mail.contoso.com|A') { [pscustomobject]@{ Type = 'A'; IPAddress = '203.0.113.10' } } }
+$global:ExoOn = $false
+function Test-ExoConnected { $global:ExoOn }
+$rows = Get-FreeBusyReport
+$fr = { param($w, $c) @($rows | Where-Object { $_.Server -eq $w -and $_.Check -like $c })[0] }
+Assert-That 'free/busy: dedicated app + OAuth, IOC enabled and reachable, EWS URL in public DNS -> OK; cloud side not checked without sign-in' ((& $fr 'on-premises' 'Hybrid app / OAuth').Status -eq 'OK' -and (& $fr 'on-premises' 'IOC *').Status -eq 'OK' -and (& $fr 'on-premises' 'EWS ExternalUrl').Status -eq 'OK' -and (& $fr 'Exchange Online' 'Exchange Online side').Status -eq 'INFO')
+$global:Ioc = @()
+$global:ExoOn = $true
+function global:Get-CloudIntraOrganizationConnector { [CmdletBinding()] param() [pscustomobject]@{ Name = 'HybridIOC - 5678'; Enabled = $false; TargetAddressDomains = @('contoso.com'); DiscoveryEndpoint = 'https://mail.contoso.com/autodiscover/autodiscover.svc' } }
+function global:Get-CloudMailbox { [CmdletBinding()] param($ResultSize, $RecipientTypeDetails) [pscustomobject]@{ PrimarySmtpAddress = 'cloud@contoso.com' } }
+function global:Test-CloudOAuthConnectivity { [CmdletBinding()] param($Service, $TargetUri, $Mailbox) $global:CloudOAuthArgs = "$Service $TargetUri $Mailbox"; [pscustomobject]@{ ResultType = 'Error' } }
+$rows = Get-FreeBusyReport
+Assert-That 'free/busy: no IOC on-premises -> FAIL; cloud IOC disabled and cloud OAuth test failing -> FAIL (signed in)' ((& $fr 'on-premises' 'IntraOrganizationConnector').Status -eq 'FAIL' -and (& $fr 'Exchange Online' 'IOC *').Status -eq 'FAIL' -and (& $fr 'Exchange Online' 'OAuth to on-premises').Status -eq 'FAIL' -and $global:CloudOAuthArgs -eq 'EWS https://mail.contoso.com/x cloud@contoso.com')
+Set-Item function:Resolve-PublicName $origRpn2; Set-Item function:Test-ExoConnected $origExoOn
+Remove-Item function:global:Get-CloudIntraOrganizationConnector, function:global:Get-CloudMailbox, function:global:Test-CloudOAuthConnectivity
+Set-Item function:Get-HybridAppScript $origGetScript
+$env:ExchangeInstallPath = $savedExPath
+Remove-Item function:Start-Process, function:Show-InfoBox, function:Test-HttpsReachable, function:Get-AllInOneBlockers, function:Get-ExchangeFileBuild
+$global:Evo = @(); $global:Ovr = @(); $script:ui.DryRunCheck.IsChecked = $true; Reset-MockOrg
+
+# ---------------------------------------------------------------------------------------------
 Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 if ($script:Failures) { Write-Host "`n$($script:Failures) check(s) FAILED" -ForegroundColor Red; exit 1 }
 Write-Host "`nAll checks passed." -ForegroundColor Green
