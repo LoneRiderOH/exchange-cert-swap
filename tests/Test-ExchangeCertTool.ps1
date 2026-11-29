@@ -651,6 +651,70 @@ Assert-That 'Auth upload: next Auth certificate missing on the servers -> stops,
 function global:Get-AuthConfig { [pscustomobject]@{ CurrentCertificateThumbprint = $Org.Auth; PreviousCertificateThumbprint = $null; NextCertificateThumbprint = $Org.AuthNext; NextCertificateEffectiveDate = $Org.AuthNextDate } }
 Remove-Item function:Start-Process, function:Invoke-WebRequest, function:Get-AuthenticodeSignature
 $script:ui.DryRunCheck.IsChecked = $true
+
+# ---------------------------------------------------------------------------------------------
+# Hybrid app check: dedicated app or shared service principal (read-only)
+# ---------------------------------------------------------------------------------------------
+$appId = '11111111-2222-3333-4444-555555555555'
+$global:Evo = @([pscustomobject]@{ Name = 'EvoSts - 1234'; Realm = 'tenant-guid'; ApplicationIdentifier = $null })
+$global:Ovr = @()
+$global:Builds = @{ 'ex01.contoso.local' = '15.02.1748.024'; 'ex02.contoso.local' = '15.02.2562.017' }
+$global:OAuth = [pscustomobject]@{ ResultType = 'Success'; Detail = [pscustomobject]@{ FullId = "L:$appId-AS:00000002-0000-0ff1-ce00-000000000000" } }
+function global:Get-AuthServer { [CmdletBinding()] param() $global:Evo }
+function global:Get-SettingOverride { [CmdletBinding()] param() $global:Ovr }
+function global:Get-Mailbox { [CmdletBinding()] param($ResultSize, $RecipientTypeDetails) [pscustomobject]@{ Name = 'Alice'; PrimarySmtpAddress = 'alice@contoso.com' } }
+function global:Test-OAuthConnectivity { [CmdletBinding()] param($Service, $TargetUri, $Mailbox) $Calls.Add("Test-OAuthConnectivity $Mailbox"); $global:OAuth }
+function Invoke-Command { param($ComputerName, $ScriptBlock, $ArgumentList, $ErrorAction) $b = $global:Builds[$ComputerName]; if (-not $b) { throw "WinRM cannot reach $ComputerName" }; $b }
+$global:Shown = $null
+function Show-InfoBox { param($Message, $Title, $Icon) $global:Shown = @{ Message = $Message; Icon = $Icon } }
+
+$bt = @{ '15.1.2507.55' = $true; '15.1.2507.44' = $false; '15.1.2375.37' = $false; '15.2.1258.39' = $false; '15.2.1544.25' = $true; '15.2.1544.14' = $false; '15.2.1748.24' = $true; '15.2.1748.10' = $false; '15.2.2562.17' = $true; '15.2.2562.41' = $true; '15.2.2600.5' = $true }
+$bad = @($bt.Keys | Where-Object { (Test-HybridAppBuild -Version ([version]$_)) -ne $bt[$_] })
+Assert-That 'hybrid app: supported builds (April 2025 HU per CU, SE) recognised, older ones not' (-not $bad -and "$(ConvertTo-ExchangeVersion '15.02.1748.024')" -eq '15.2.1748.24')
+
+$Calls.Clear(); $mark = (& $logText).Length
+$st = Get-HybridAppStatus -Full
+Assert-That 'hybrid app: no app ID on evoSTS = shared service principal, fix = FullyConfigureExchangeHybridApplication, no live test' ($st.Verdict -eq 'Shared' -and ($st.Fixes -join ' ') -match '-FullyConfigureExchangeHybridApplication' -and ($st.Problems -join ' ') -match '31 October 2025' -and $Calls.Count -eq 0)
+
+$global:Evo[0].ApplicationIdentifier = $appId
+$st = Get-HybridAppStatus
+Assert-That 'hybrid app: app ID but no setting override = incomplete, fix = New-SettingOverride' ($st.Verdict -eq 'Incomplete' -and ($st.Fixes -join ' ') -match 'New-SettingOverride -Name "EnableExchangeHybrid3PAppFeature" -Component "Global" -Section "ExchangeOnpremAsThirdPartyAppId"')
+
+$global:Ovr = @([pscustomobject]@{ Name = 'EnableExchangeHybrid3PAppFeature'; ComponentName = 'Global'; SectionName = 'ExchangeOnpremAsThirdPartyAppId'; Parameters = @('Enabled=true'); Server = $null })
+$Calls.Clear(); $global:Shown = $null; $mark = (& $logText).Length
+Invoke-CheckHybridApp
+$runLog = (& $logText).Substring($mark)
+Assert-That 'hybrid app: app ID + override + supported builds + token with the app = DEDICATED, shown as information' ($runLog -match 'Hybrid uses the DEDICATED Exchange hybrid app \(app ID 11111111' -and $runLog -match 'Test-OAuthConnectivity: PASSED for alice@contoso\.com' -and $runLog -match 'EX02: build 15\.2\.2562\.17 - supports' -and $global:Shown.Icon -eq 'Information' -and $global:Shown.Message -match 'Nothing was changed')
+Assert-That 'hybrid app check is read-only: only Test-OAuthConnectivity ran, no Set-/New-/Remove- cmdlet' (@($Calls).Count -eq 1 -and @($Calls -match '^(Set|New|Remove|Enable|Import)-').Count -eq 0)
+
+$global:Builds['ex02.contoso.local'] = '15.01.2507.044'
+$global:OAuth = [pscustomobject]@{ ResultType = 'Success'; Detail = [pscustomobject]@{ FullId = 'L:00000002-0000-0ff1-ce00-000000000000-AS:x' } }
+$st = Get-HybridAppStatus -Full
+Assert-That 'hybrid app: old build and a token without the dedicated app are reported' (@($st.Builds | Where-Object { $_.Server -eq 'EX02' -and $_.Supported -eq $false }).Count -eq 1 -and ($st.Problems -join ' ') -match 'Too old for the dedicated app: EX02 \(15\.1\.2507\.44\)' -and $st.Test -match 'not with the dedicated app')
+$global:Builds.Remove('ex02.contoso.local')
+$st = Get-HybridAppStatus -Full
+Assert-That 'hybrid app: build not readable (no remoting) = unknown, not "too old"' (@($st.Builds | Where-Object { $_.Server -eq 'EX02' -and $null -eq $_.Supported }).Count -eq 1 -and ($st.Info -join ' ') -match 'Build not read on EX02')
+
+$global:Evo = @()
+$Org.Hybrid = $null
+Assert-That 'hybrid app: no evoSTS and no hybrid configuration = not hybrid' ((Get-HybridAppStatus).Verdict -eq 'NotHybrid')
+$Org.Hybrid = 'old'
+Assert-That 'hybrid app: hybrid without an evoSTS auth server = no OAuth' ((Get-HybridAppStatus).Verdict -eq 'NoOAuth')
+
+# the upload dialog warns when there is no dedicated app
+$global:Evo = @([pscustomobject]@{ Name = 'EvoSts - 1234'; Realm = 'tenant-guid'; ApplicationIdentifier = $null })
+function Confirm-Action { param($Message, $Title) $global:AskedMsg = $Message; $false }
+$global:AskedMsg = ''
+Invoke-UploadAuthToEntra
+Assert-That 'Auth upload dialog: shared service principal is pointed out, cancel changes nothing' ($global:AskedMsg -match 'NOTE: Hybrid uses the legacy SHARED service principal' -and $global:AskedMsg -match 'Check hybrid app')
+function Confirm-Action { param($Message, $Title) $global:AskedTitle = $Title; $true }
+
+# the inventory logs a one-line result
+$global:Evo[0].ApplicationIdentifier = $appId; $mark = (& $logText).Length
+Update-Inventory
+Assert-That 'inventory: one-line hybrid app result' ((& $logText).Substring($mark) -match 'Hybrid app: Hybrid uses the DEDICATED Exchange hybrid app')
+$global:Evo = @(); $global:Ovr = @()
+Remove-Item function:Invoke-Command, function:Show-InfoBox
 Reset-MockOrg
 
 # ---------------------------------------------------------------------------------------------
