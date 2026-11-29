@@ -1,0 +1,66 @@
+name: Release
+
+# Push a tag vX.Y.Z (equal to $script:ToolVersion in ExchangeCertTool.ps1) to publish a release:
+#   git tag -a v1.0.3 -m "What changed"      # the tag message becomes the release notes
+#   git push origin v1.0.3
+# The release carries ExchangeCertTool.ps1 and ExchangeCertTool.ps1.sha256 - the two files the self-update reads.
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: test
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the version and build the release files
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = '${{ github.ref_name }}'
+          $text = Get-Content ExchangeCertTool.ps1 -Raw
+          if ($text -notmatch "\`$script:ToolVersion = '(\d+\.\d+\.\d+)'") { throw '$script:ToolVersion not found in ExchangeCertTool.ps1' }
+          if ("v$($Matches[1])" -ne $tag) { throw "Tag $tag does not match `$script:ToolVersion = '$($Matches[1])' - the updater would install it again and again. Fix the version or the tag." }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item ExchangeCertTool.ps1 dist\
+          $errs = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path dist\ExchangeCertTool.ps1).Path, [ref]$null, [ref]$errs)
+          if ($errs.Count) { throw "ExchangeCertTool.ps1 does not parse: $($errs[0].Message)" }
+          $hash = (Get-FileHash dist\ExchangeCertTool.ps1 -Algorithm SHA256).Hash
+          [IO.File]::WriteAllText("$PWD\dist\ExchangeCertTool.ps1.sha256", "$hash  ExchangeCertTool.ps1`n")
+          "SHA-256 $hash"
+          $notes = (git tag -l --format='%(contents)' $tag | Out-String).Trim()
+          if (-not $notes) { $notes = "ExchangeCertTool $tag" }
+          [IO.File]::WriteAllText("$PWD\dist\notes.md", $notes)
+
+      - name: Publish the release
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create '${{ github.ref_name }}' dist\ExchangeCertTool.ps1 dist\ExchangeCertTool.ps1.sha256 --title '${{ github.ref_name }}' --notes-file dist\notes.md --verify-tag
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Verify the published files
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path check | Out-Null
+          gh release download '${{ github.ref_name }}' --dir check
+          $expected = ((Get-Content check\ExchangeCertTool.ps1.sha256 -Raw) -split '\s+')[0]
+          $actual = (Get-FileHash check\ExchangeCertTool.ps1 -Algorithm SHA256).Hash
+          if ($expected -ne $actual) { throw "Published SHA-256 mismatch: $expected vs $actual" }
+          "Published files verified: $actual"

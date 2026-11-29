@@ -1,0 +1,35 @@
+name: CI
+
+# Static analysis and the offline test suite on Windows PowerShell 5.1, for every push and pull request.
+# Also called by the release workflow, so a release is only built from code that passes.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Versions
+        shell: powershell
+        run: |
+          "Windows PowerShell $($PSVersionTable.PSVersion)"
+          $v = if ((Get-Content ExchangeCertTool.ps1 -Raw) -match "\`$script:ToolVersion = '([\d.]+)'") { $Matches[1] } else { '?' }
+          "ExchangeCertTool $v"
+
+      - name: Static analysis (PSScriptAnalyzer)
+        shell: powershell
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\Invoke-Lint.ps1
+
+      - name: Tests (mocked Exchange, no network changes)
+        shell: powershell
+        run: powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File tests\Test-ExchangeCertTool.ps1
