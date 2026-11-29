@@ -137,7 +137,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not $LogDirectory) { $LogDirectory = Join-Path $PSScriptRoot 'logs' }
 $script:ToolPath = $PSCommandPath   # the scheduled renewal task runs this file
-$script:ToolVersion = '1.0.0'       # must match the GitHub release tag (vX.Y.Z); the updater checks it
+$script:ToolVersion = '1.0.1'       # must match the GitHub release tag (vX.Y.Z); the updater checks it
 $script:UpdateRepo = 'LoneRiderOH/exchange-cert-swap'
 
 if ($PSVersionTable.PSEdition -eq 'Core') {
@@ -4715,6 +4715,7 @@ function Install-ToolUpdate {
         $backup = "$($script:ToolPath).v$($script:ToolVersion).bak"
         Copy-Item -LiteralPath $script:ToolPath -Destination $backup -Force
         Copy-Item -LiteralPath $new -Destination $script:ToolPath -Force
+        $script:UpdateInstalled = "$($Release.Version)"   # a second check in this session must not overwrite the .bak
         Write-Log "Updated $($script:ToolPath) from $($script:ToolVersion) to $($Release.Version) (SHA-256 $actual verified). Previous version kept as $backup." OK
         Write-Log "Rollback: Copy-Item -LiteralPath '$backup' -Destination '$($script:ToolPath)' -Force" CMD
     }
@@ -4723,6 +4724,11 @@ function Install-ToolUpdate {
 
 function Invoke-UpdateCheck {
     param([switch]$Startup)
+    if ($script:UpdateInstalled) {
+        Write-Log "Version $($script:UpdateInstalled) is already installed in $($script:ToolPath) - restart the tool to use it." WARN
+        if (-not $Startup) { Show-InfoBox "Version $($script:UpdateInstalled) is already installed. Close the tool and start it again." 'Check for updates' }
+        return
+    }
     $rel = $null
     try { $rel = Get-LatestRelease }
     catch {

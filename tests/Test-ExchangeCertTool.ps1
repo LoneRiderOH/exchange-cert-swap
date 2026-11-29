@@ -1004,6 +1004,10 @@ $global:Rel.Version = [version]'9.9.9'; $mark = (& $logText).Length
 Invoke-UpdateCheck
 $bak = "$($script:ToolPath).v$($script:ToolVersion).bak"
 Assert-That 'update: verified file installed, previous version kept as .bak, rollback command logged' ((Get-Content -LiteralPath $script:ToolPath -Raw) -eq $newText -and (Test-Path -LiteralPath $bak) -and (Get-Content -LiteralPath $bak -Raw) -eq $origText -and (& $logText).Substring($mark) -match 'Rollback: Copy-Item .*\.bak' -and $global:LastPrompt -match 'notes')
+$global:Prompts = 0
+Invoke-UpdateCheck
+Assert-That 'update: a second check in the same session does not install again (the .bak stays the old version)' ($Prompts -eq 0 -and (Get-Content -LiteralPath $bak -Raw) -eq $origText -and (& $logText) -match 'already installed')
+$script:UpdateInstalled = $null
 Copy-Item -LiteralPath $bak -Destination $script:ToolPath -Force
 $global:Answer = 'Cancel'
 Invoke-UpdateCheck
