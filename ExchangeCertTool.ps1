@@ -463,7 +463,7 @@ function Get-RemoteTlsCertificate {
         }
         $script:__tlsPolicyErrors = $null
         $callback = [System.Net.Security.RemoteCertificateValidationCallback] {
-            param($sender, $cert, $chain, $sslErrors)
+            param($callbackSender, $callbackCert, $callbackChain, $sslErrors)   # signature of RemoteCertificateValidationCallback
             $script:__tlsPolicyErrors = $sslErrors
             return $true   # we only inspect the certificate; trust is reported, not enforced
         }
@@ -595,13 +595,13 @@ function Update-Inventory {
     $script:State.Inventory = $rows.ToArray()
     $script:ui.InventoryGrid.ItemsSource = (ConvertTo-DataTable $rows.ToArray() @('Server', 'Thumbprint', 'Subject', 'Services', 'NotAfter', 'DaysLeft', 'SelfSigned', 'Role', 'Issuer', 'Domains')).DefaultView
     Write-Log ("Inventory: {0} certificate(s) on {1} server(s)." -f $rows.Count, $servers.Count) OK
-    if ($authConfig) { Test-AuthCertificate -Rows $rows.ToArray() -Servers $servers -AuthConfig $authConfig }
+    if ($authConfig) { Test-AuthCertificate -Rows $rows.ToArray() -Servers $servers }
     try { Write-HybridAppStatus -Status (Get-HybridAppStatus) -Brief } catch { }
 }
 
 # Logs the Auth (OAuth) certificate's expiry and the servers that miss it.
 function Test-AuthCertificate {
-    param([object[]]$Rows, [string[]]$Servers, $AuthConfig)
+    param([object[]]$Rows, [string[]]$Servers)   # reads the Auth thumbprints from $script:State (set by Update-Inventory)
     $thumb = $script:State.AuthThumb
     $fix = 'Use "Renew / copy Auth certificate" on tab 1.'
     if (-not $thumb) { Write-Log "No Auth (OAuth) certificate is configured (Get-AuthConfig). OAuth (hybrid free/busy, OWA/ECP sign-in) needs one. $fix" WARN; return }
@@ -3343,6 +3343,7 @@ function Set-LeNamesFromExchange {
 }
 
 function ConvertFrom-LePluginArgs {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingConvertToSecureStringWithPlainText', '', Justification = 'Converts a plugin secret the admin typed (secure:...) INTO a SecureString for Posh-ACME; it is never logged.')]
     param([string]$Text)
     $h = @{}
     foreach ($line in ($Text -split "`r?`n")) {
@@ -3559,7 +3560,6 @@ function Start-LeRequest {
     if ($script:Le.Challenges.Count) { throw 'A previous request still has challenges in place. Click "Continue" or "Clean up challenges" first.' }
     $email = $script:ui.LeEmailBox.Text.Trim()
     if ($email -and $email -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') { throw "Not a valid e-mail address: $email" }
-    $prod = -not $provider.Staging
     $acmeServer = $provider.Server
     $eabKid = $script:ui.LeEabKidBox.Text.Trim()
     $eabHmac = $script:ui.LeEabHmacBox.Password.Trim()
@@ -3684,6 +3684,8 @@ function Start-LeRequest {
 }
 
 function New-RandomSecurePassword {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingConvertToSecureStringWithPlainText', '', Justification = 'Wraps a freshly generated random password in a SecureString; the plain value exists only in memory.')]
+    param()
     $bytes = New-Object byte[] 24
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
     try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
@@ -3840,6 +3842,8 @@ $script:RenewalProfileFile = Join-Path $env:LOCALAPPDATA 'ExchangeCertTool\renew
 # Saved after every certificate issued by a production CA: what -Renew needs to request the next one.
 # Secrets are not in it: the Cloudflare token has its own DPAPI file; plugin arguments are DPAPI-encrypted here.
 function Save-RenewalProfile {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingConvertToSecureStringWithPlainText', '', Justification = 'Plugin arguments go into a SecureString only to be DPAPI-encrypted with ConvertFrom-SecureString before saving.')]
+    param()
     $mode = $script:Le.UiMode
     if ($mode -eq 'DNSManual') { Write-Log 'Automatic renewal (-Renew) cannot use DNS-01 manual. Use HTTP-01, Cloudflare or a DNS plugin to make renewals automatic.' INFO; return }
     if ($mode -eq 'Cloudflare' -and -not $script:ui.LeCfRememberCheck.IsChecked) { Write-Log 'For automatic renewal (-Renew), tick "Remember the token" on tab 1b and test the token once.' WARN }
