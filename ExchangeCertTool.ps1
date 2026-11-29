@@ -103,12 +103,18 @@ param(
     [switch]$ForceRenew,
     [string[]]$NotifyTo,
     [string]$NotifyFrom,
-    [string]$SmtpServer = 'localhost'
+    [string]$SmtpServer = 'localhost',
+    [switch]$Report,
+    [int]$WarnDays = 30,
+    [string[]]$ReportEndpoints,
+    [switch]$ReportOnlyProblems
 )
 
 $ErrorActionPreference = 'Stop'
 if (-not $LogDirectory) { $LogDirectory = Join-Path $PSScriptRoot 'logs' }
 $script:ToolPath = $PSCommandPath   # the scheduled renewal task runs this file
+$script:ToolVersion = '1.0.0'       # must match the GitHub release tag (vX.Y.Z); the updater checks it
+$script:UpdateRepo = 'LoneRiderOH/exchange-cert-swap'
 
 if ($PSVersionTable.PSEdition -eq 'Core') {
     throw 'Run this tool in Windows PowerShell 5.1 (powershell.exe), not PowerShell 7 - the Exchange cmdlets and WPF host require it.'
@@ -152,7 +158,7 @@ $script:Unattended = $false   # -Renew: no dialogs, confirmations are automatic
 $script:ErrorCount = 0        # ERROR lines written so far (-Renew stops on new errors)
 
 if (-not (Test-Path -LiteralPath $LogDirectory)) { New-Item -ItemType Directory -Path $LogDirectory -Force | Out-Null }
-$script:LogFile = Join-Path $LogDirectory ('{0}_{1:yyyyMMdd_HHmmss}.log' -f $(if ($Renew) { 'CertRenew' } else { 'CertSwap' }), (Get-Date))
+$script:LogFile = Join-Path $LogDirectory ('{0}_{1:yyyyMMdd_HHmmss}.log' -f $(if ($Renew) { 'CertRenew' } elseif ($Report) { 'CertReport' } else { 'CertSwap' }), (Get-Date))
 
 function Update-Ui {
     if ($script:Window) {
@@ -3864,7 +3870,7 @@ function Get-RenewalBlockers {
 }
 
 function Send-RenewalReport {
-    param([string]$Result)
+    param([string]$Result, [string]$Subject)
     # From a scheduled task "-NotifyTo a@x,b@y" arrives as one string: split it.
     $to = @($NotifyTo | ForEach-Object { "$_" -split '[,;\s]+' } | Where-Object { $_ })
     if (-not $to) { return }
@@ -3875,11 +3881,299 @@ function Send-RenewalReport {
     }
     if (-not $from) { $from = "ExchangeCertTool@$env:USERDNSDOMAIN" }
     try {
-        Send-MailMessage -SmtpServer $SmtpServer -From $from -To $NotifyTo -Subject "[ExchangeCertTool] Certificate renewal $Result on $env:COMPUTERNAME" `
+        if (-not $Subject) { $Subject = "[ExchangeCertTool] Certificate renewal $Result on $env:COMPUTERNAME" }
+        Send-MailMessage -SmtpServer $SmtpServer -From $from -To $NotifyTo -Subject $Subject `
             -Body (Get-Content -LiteralPath $script:LogFile -Raw) -Encoding UTF8 -ErrorAction Stop
         Write-Log "Report sent to $($NotifyTo -join ', ') via $SmtpServer." OK
     }
     catch { Write-Log "Could not send the report to $($NotifyTo -join ', ') via ${SmtpServer}: $($_.Exception.Message)" ERROR }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Tool settings (%LOCALAPPDATA%\ExchangeCertTool\settings.json) and self-update from GitHub releases - tab 6
+# The update is downloaded from the latest release, checked against the release's SHA-256 file, parsed, its
+# version string checked and - if this copy is Authenticode-signed - its signature and signer compared.
+# The previous script is kept as <script>.v<version>.bak. Never automatic in unattended runs.
+# ---------------------------------------------------------------------------------------------
+$script:SettingsFile = Join-Path $env:LOCALAPPDATA 'ExchangeCertTool\settings.json'
+
+function Get-ToolSettings {
+    $d = [ordered]@{ CheckUpdates = $true; SkipVersion = ''; ReportEndpoints = @(); ReportWarnDays = 30 }
+    if (Test-Path -LiteralPath $script:SettingsFile) {
+        try { foreach ($pp in (Get-Content -LiteralPath $script:SettingsFile -Raw | ConvertFrom-Json).PSObject.Properties) { $d[$pp.Name] = $pp.Value } }
+        catch { Write-Log "Settings file $($script:SettingsFile) is unreadable - using defaults: $($_.Exception.Message)" WARN }
+    }
+    [pscustomobject]$d
+}
+
+function Save-ToolSettings {
+    param([Parameter(Mandatory)]$Settings)
+    New-Item -ItemType Directory -Path (Split-Path $script:SettingsFile) -Force | Out-Null
+    $Settings | ConvertTo-Json | Set-Content -LiteralPath $script:SettingsFile -Encoding UTF8
+}
+
+function ConvertTo-ToolVersion {
+    param([string]$Text)
+    if ($Text -match '(\d+)\.(\d+)\.(\d+)') { return [version]::new([int]$Matches[1], [int]$Matches[2], [int]$Matches[3]) }
+    $null
+}
+
+function Get-LatestRelease {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $r = Invoke-RestMethod -Uri "https://api.github.com/repos/$($script:UpdateRepo)/releases/latest" -Headers @{ 'User-Agent' = 'ExchangeCertTool'; Accept = 'application/vnd.github+json' } -UseBasicParsing -TimeoutSec 10 -ErrorAction Stop
+    $asset = @($r.assets | Where-Object { $_.name -eq 'ExchangeCertTool.ps1' })[0]
+    $sha = @($r.assets | Where-Object { $_.name -eq 'ExchangeCertTool.ps1.sha256' })[0]
+    [pscustomobject]@{ Version = ConvertTo-ToolVersion "$($r.tag_name)"; Tag = "$($r.tag_name)"; Notes = "$($r.body)"; Page = "$($r.html_url)"
+        Url = "$($asset.browser_download_url)"; ShaUrl = "$($sha.browser_download_url)" }
+}
+
+# Yes = update, No = later, Cancel = skip this version. Separate function so the tests can answer it.
+function Show-UpdatePrompt {
+    param([string]$Message)
+    if (-not $script:Window -or $script:Unattended) { return 'No' }
+    "$([System.Windows.MessageBox]::Show($script:Window, $Message, 'ExchangeCertTool update', [System.Windows.MessageBoxButton]::YesNoCancel, [System.Windows.MessageBoxImage]::Question))"
+}
+
+function Install-ToolUpdate {
+    param([Parameter(Mandatory)]$Release)
+    $work = Join-Path ([IO.Path]::GetTempPath()) ('ExchangeCertTool-update-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $work | Out-Null
+    try {
+        $new = Join-Path $work 'ExchangeCertTool.ps1'; $shaFile = Join-Path $work 'ExchangeCertTool.ps1.sha256'
+        Write-Log "Downloading $($Release.Url)"
+        Invoke-WebRequest -Uri $Release.Url -OutFile $new -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+        Invoke-WebRequest -Uri $Release.ShaUrl -OutFile $shaFile -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
+        $expected = if ((Get-Content -LiteralPath $shaFile -Raw) -match '([0-9A-Fa-f]{64})') { $Matches[1].ToUpperInvariant() } else { '' }
+        $actual = (Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash.ToUpperInvariant()
+        if (-not $expected -or $expected -ne $actual) { throw "SHA-256 mismatch (expected '$expected', got $actual). The download was NOT installed." }
+        $perr = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($new, [ref]$null, [ref]$perr)
+        if ($perr.Count) { throw "The downloaded script does not parse ($($perr[0].Message)). It was NOT installed." }
+        $text = Get-Content -LiteralPath $new -Raw
+        if ($text -notmatch "\`$script:ToolVersion = '(\d+\.\d+\.\d+)'" -or (ConvertTo-ToolVersion $Matches[1]) -ne $Release.Version) { throw "The downloaded script is not version $($Release.Version). It was NOT installed." }
+        $curSig = Get-AuthenticodeSignature -LiteralPath $script:ToolPath
+        if ("$($curSig.Status)" -eq 'Valid') {
+            $newSig = Get-AuthenticodeSignature -LiteralPath $new
+            if ("$($newSig.Status)" -ne 'Valid' -or "$($newSig.SignerCertificate.Subject)" -ne "$($curSig.SignerCertificate.Subject)") {
+                throw "This copy is signed by $($curSig.SignerCertificate.Subject), but the download is not validly signed by the same signer (status $($newSig.Status)). It was NOT installed."
+            }
+        }
+        $backup = "$($script:ToolPath).v$($script:ToolVersion).bak"
+        Copy-Item -LiteralPath $script:ToolPath -Destination $backup -Force
+        Copy-Item -LiteralPath $new -Destination $script:ToolPath -Force
+        Write-Log "Updated $($script:ToolPath) from $($script:ToolVersion) to $($Release.Version) (SHA-256 $actual verified). Previous version kept as $backup." OK
+        Write-Log "Rollback: Copy-Item -LiteralPath '$backup' -Destination '$($script:ToolPath)' -Force" CMD
+    }
+    finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+function Invoke-UpdateCheck {
+    param([switch]$Startup)
+    $rel = $null
+    try { $rel = Get-LatestRelease }
+    catch {
+        if ($Startup) { Write-Log "Update check skipped (GitHub not reachable: $($_.Exception.Message))."; return }
+        throw "Could not check for updates on GitHub: $($_.Exception.Message)"
+    }
+    $cur = ConvertTo-ToolVersion $script:ToolVersion
+    if (-not $rel.Version -or $rel.Version -le $cur) {
+        Write-Log "ExchangeCertTool $($script:ToolVersion) is the latest version." OK
+        if (-not $Startup) { Show-InfoBox "ExchangeCertTool $($script:ToolVersion) is the latest version." 'Check for updates' }
+        return
+    }
+    $settings = Get-ToolSettings
+    if ($Startup -and "$($settings.SkipVersion)" -eq "$($rel.Version)") { Write-Log "Version $($rel.Version) is available ($($rel.Page)); you chose to skip it."; return }
+    if (-not $rel.Url -or -not $rel.ShaUrl) { Write-Log "Version $($rel.Version) is available at $($rel.Page), but the release has no ExchangeCertTool.ps1 + .sha256 files - download it by hand." WARN; return }
+    $notes = "$($rel.Notes)".Trim(); if ($notes.Length -gt 1500) { $notes = $notes.Substring(0, 1500) + ' ...' }
+    Write-Log "ExchangeCertTool $($rel.Version) is available (this is $($script:ToolVersion)): $($rel.Page)" WARN
+    $msg = "ExchangeCertTool $($rel.Version) is available (you have $($script:ToolVersion)).`n`n$notes`n`n" +
+    "Update now? The tool downloads it from GitHub, checks its SHA-256, that it parses and its version$(if ("$((Get-AuthenticodeSignature -LiteralPath $script:ToolPath).Status)" -eq 'Valid') { ' and signature' }), keeps this version as a .bak file next to the script and restarts.`n`n" +
+    "Yes = update now     No = remind me next time     Cancel = skip this version"
+    switch (Show-UpdatePrompt $msg) {
+        'Yes' {
+            Install-ToolUpdate -Release $rel
+            if ($script:Window -and -not $script:Unattended) {
+                Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$($script:ToolPath)`"") | Out-Null
+                $script:Window.Close()
+            }
+        }
+        'Cancel' { $settings.SkipVersion = "$($rel.Version)"; Save-ToolSettings $settings; Write-Log "Version $($rel.Version) skipped. ""Check for updates"" on tab 6 still offers it." }
+        default { Write-Log 'Update postponed.' }
+    }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Certificate expiry report - tab 6 and -Report (scheduled task, e-mail)
+# Covers every certificate in use: Exchange certificates with services, the Auth certificate (current/next),
+# what each server and each extra endpoint (load balancer, Edge, ...) really serves, and connector pins.
+# ---------------------------------------------------------------------------------------------
+$script:ReportTaskName = 'ExchangeCertTool certificate report'
+
+# All mailbox servers into $script:State.Servers without the window (for -Report).
+function Initialize-ServerState {
+    $script:State.Servers = @{}
+    foreach ($s in @(Get-ExchangeServer | Where-Object { "$($_.ServerRole)" -match 'Mailbox' } | Sort-Object Name)) {
+        $script:State.Servers["$($s.Name)"] = @{ Fqdn = "$($s.Fqdn)"; Version = "$($s.AdminDisplayVersion)"; InternalTransportThumb = $null }
+    }
+}
+
+function Get-ExpiryStatus {
+    param([Nullable[int]]$Days, [int]$WarnDays)
+    if ($null -eq $Days) { 'WARN' } elseif ($Days -lt 0) { 'EXPIRED' } elseif ($Days -le 7) { 'CRITICAL' } elseif ($Days -le $WarnDays) { 'WARN' } else { 'OK' }
+}
+
+function Get-ExpiryReport {
+    param([int]$WarnDays = 30, [string[]]$Endpoints)
+    $rows = New-Object System.Collections.Generic.List[object]
+    $now = Get-Date
+    $add = {
+        param([string]$Item, [string]$Where, $NotAfter, [string]$Note, [int]$Warn = $WarnDays, [string]$Status)
+        $days = if ($NotAfter) { [int][math]::Floor(([datetime]$NotAfter - $now).TotalDays) } else { $null }
+        if (-not $Status) { $Status = Get-ExpiryStatus -Days $days -WarnDays $Warn }
+        $rows.Add([pscustomobject]@{ Status = $Status; DaysLeft = $days; Expires = $(if ($NotAfter) { ([datetime]$NotAfter).ToString('yyyy-MM-dd') } else { '' }); Item = $Item; Where = $Where; Note = $Note })
+    }
+    $servers = @($script:State.Servers.Keys | Sort-Object)
+    $auth = $null
+    try { $auth = Get-AuthConfig -ErrorAction Stop } catch { & $add 'Auth certificate' '(organization)' $null "Get-AuthConfig failed: $($_.Exception.Message)" -Status 'WARN' }
+    $cur = "$($auth.CurrentCertificateThumbprint)"; $next = "$($auth.NextCertificateThumbprint)"
+    $seen = [ordered]@{}; $installed = @{}
+    foreach ($s in $servers) {
+        try { $certs = @(Get-ExchangeCertificate -Server $s -ErrorAction Stop) }
+        catch { & $add 'Exchange certificates' $s $null "Get-ExchangeCertificate failed: $($_.Exception.Message)" -Status 'WARN'; continue }
+        foreach ($c in $certs) {
+            $t = "$($c.Thumbprint)"
+            $key = (ConvertTo-NormalizedDn "$($c.Issuer)") + '|' + (ConvertTo-NormalizedDn "$($c.Subject)")
+            if (-not $installed.ContainsKey($key)) { $installed[$key] = New-Object System.Collections.Generic.List[object] }
+            $installed[$key].Add($c)
+            $svc = @(Get-ServiceList $c)
+            $role = if ($t -and $t -eq $cur) { 'Auth certificate (current)' } elseif ($t -and $t -eq $next) { 'Auth certificate (next)' } else { '' }
+            if (-not $role -and ("$($c.IsSelfSigned)" -eq 'True' -or -not $svc)) { continue }   # Exchange's own self-signed ones; unused ones
+            if (-not $seen.Contains($t)) { $seen[$t] = @{ Cert = $c; Role = $role; Servers = New-Object System.Collections.Generic.List[string]; Svc = ($svc -join ',') } }
+            $seen[$t].Servers.Add($s)
+        }
+    }
+    foreach ($t in $seen.Keys) {
+        $e = $seen[$t]
+        $item = if ($e.Role) { $e.Role } else { "$($e.Cert.Subject)" }
+        & $add $item ($e.Servers -join ', ') $e.Cert.NotAfter "$t$(if ($e.Svc) { "; $($e.Svc)" })" -Warn $(if ($e.Role) { 60 } else { $WarnDays })
+    }
+    if ($auth -and -not $cur) { & $add 'Auth certificate' '(organization)' $null 'No Auth certificate is configured (Get-AuthConfig).' -Status 'CRITICAL' }
+    elseif ($cur -and -not @($seen.Keys | Where-Object { $_ -eq $cur })) { & $add 'Auth certificate (current)' '(organization)' $null "$cur is not installed on any mailbox server." -Status 'CRITICAL' }
+
+    # Connector and hybrid pins: the pinned certificate must be installed and valid.
+    $pins = New-Object System.Collections.Generic.List[object]
+    try { foreach ($c in @(Get-SendConnector -ErrorAction Stop)) { if ("$($c.TlsCertificateName)") { $pins.Add(@("Send connector $($c.Identity)", "$($c.TlsCertificateName)")) } } } catch { }
+    foreach ($s in $servers) { try { foreach ($c in @(Get-ReceiveConnector -Server $s -ErrorAction Stop)) { if ("$($c.TlsCertificateName)") { $pins.Add(@("Receive connector $($c.Identity)", "$($c.TlsCertificateName)")) } } } catch { } }
+    $hc = Get-HybridConfigSafe
+    if ($hc -and "$($hc.TlsCertificateName)") { $pins.Add(@('Hybrid configuration', "$($hc.TlsCertificateName)")) }
+    foreach ($pin in $pins) {
+        if ($pin[1] -notmatch '^<I>(.*)<S>(.*)$') { continue }
+        $key = (ConvertTo-NormalizedDn $Matches[1]) + '|' + (ConvertTo-NormalizedDn $Matches[2]); $subj = $Matches[2]
+        $match = @($installed[$key] | Where-Object { $_ } | Sort-Object { [datetime]$_.NotAfter } -Descending)
+        if (-not $match) { & $add $pin[0] '' $null "Pinned to $subj, which is not installed on any mailbox server: STARTTLS with this connector fails." -Status 'CRITICAL' }
+        else { & $add $pin[0] '' $match[0].NotAfter "Pinned to $subj ($($match[0].Thumbprint))" }
+    }
+
+    # What is really served.
+    $targets = New-Object System.Collections.Generic.List[string]
+    foreach ($s in $servers) { $f = Get-ServerFqdn $s; $targets.Add("${f}:443"); $targets.Add("${f}:25") }
+    foreach ($e in @($Endpoints | Where-Object { "$_".Trim() })) { $e = "$e".Trim(); if ($e -notmatch ':\d+$') { $e += ':443' }; $targets.Add($e) }
+    foreach ($tg in $targets) {
+        $h = $tg -replace ':\d+$', ''; $port = [int]($tg -replace '^.*:', '')
+        try {
+            $r = Get-RemoteTlsCertificate -HostName $h -Port $port -StartTls:($port -in 25, 587) -TimeoutMs 10000
+            & $add "Served on ${h}:$port" '' $r.NotAfter "$($r.Subject) ($($r.Thumbprint))"
+        }
+        catch { & $add "Served on ${h}:$port" '' $null "No TLS answer: $($_.Exception.Message)" -Status 'WARN' }
+    }
+    , $rows.ToArray()
+}
+
+function Get-ReportLevel {
+    param([object[]]$Rows)
+    if (@($Rows | Where-Object { $_.Status -in 'EXPIRED', 'CRITICAL' }).Count) { 'CRITICAL' } elseif (@($Rows | Where-Object { $_.Status -eq 'WARN' }).Count) { 'WARNING' } else { 'OK' }
+}
+
+function Write-ExpiryReport {
+    param([object[]]$Rows, [int]$WarnDays)
+    $level = Get-ReportLevel $Rows
+    Write-Log ("Certificate report: {0} - {1} item(s), {2} problem(s); warning below {3} days (60 for the Auth certificate)." -f $level, @($Rows).Count, @($Rows | Where-Object { $_.Status -ne 'OK' }).Count, $WarnDays) $(switch ($level) { 'OK' { 'OK' } 'WARNING' { 'WARN' } default { 'ERROR' } })
+    foreach ($r in @($Rows | Sort-Object @{ Expression = { switch ($_.Status) { 'EXPIRED' { 0 } 'CRITICAL' { 1 } 'WARN' { 2 } default { 3 } } } }, DaysLeft)) {
+        $line = '  {0,-8} {1,6} {2,-10}  {3}{4}  {5}' -f $r.Status, $(if ($null -ne $r.DaysLeft) { "$($r.DaysLeft)d" } else { '' }), $r.Expires, $r.Item, $(if ($r.Where) { " [$($r.Where)]" } else { '' }), $r.Note
+        Write-Log $line $(switch ($r.Status) { 'OK' { 'INFO' } 'WARN' { 'WARN' } default { 'ERROR' } })
+    }
+    $level
+}
+
+function Get-ReportOptions {
+    $wd = 0
+    if (-not [int]::TryParse($script:ui.ReportWarnDaysBox.Text.Trim(), [ref]$wd) -or $wd -lt 1 -or $wd -gt 365) { throw "Warn days '$($script:ui.ReportWarnDaysBox.Text)' must be a number from 1 to 365." }
+    $eps = @($script:ui.ReportEndpointsBox.Text -split '[,;\s]+' | Where-Object { $_ })
+    foreach ($e in $eps) { if ($e -notmatch '^[A-Za-z0-9.-]+(:\d{1,5})?$') { throw "'$e' is not host or host:port." } }
+    [pscustomobject]@{ WarnDays = $wd; Endpoints = $eps }
+}
+
+function Invoke-ExpiryReportUi {
+    Assert-Exchange
+    $o = Get-ReportOptions
+    $s = Get-ToolSettings; $s.ReportEndpoints = $o.Endpoints; $s.ReportWarnDays = $o.WarnDays; Save-ToolSettings $s
+    Write-Log "Certificate report (read-only): $(@($script:State.Servers.Keys).Count) server(s)$(if ($o.Endpoints) { ", extra endpoints $($o.Endpoints -join ', ')" })..."
+    $rows = Get-ExpiryReport -WarnDays $o.WarnDays -Endpoints $o.Endpoints
+    $level = Write-ExpiryReport -Rows $rows -WarnDays $o.WarnDays
+    $bad = @($rows | Where-Object { $_.Status -ne 'OK' })
+    $txt = "Result: $level ($(@($rows).Count) items checked)."
+    if ($bad) { $txt += "`n`n" + (($bad | Select-Object -First 15 | ForEach-Object { "$($_.Status): $($_.Item)$(if ($_.Where) { " [$($_.Where)]" }) - $(if ($_.Expires) { "expires $($_.Expires) ($($_.DaysLeft) days)" } else { $_.Note })" }) -join "`n") }
+    $txt += "`n`nThe full list is in the log. Nothing was changed."
+    Show-InfoBox $txt 'Certificate report' $(if ($level -eq 'OK') { 'Information' } else { 'Warning' })
+}
+
+function Get-ReportTaskArguments {
+    param([int]$WarnDays, [string[]]$Endpoints, [string[]]$NotifyTo, [switch]$OnlyProblems, [string]$LogDir)
+    $a = @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$script:ToolPath`"", '-Report', '-WarnDays', "$WarnDays")
+    if (@($Endpoints).Count) { $a += '-ReportEndpoints'; $a += (@($Endpoints) -join ',') }
+    if ($OnlyProblems) { $a += '-ReportOnlyProblems' }
+    if (@($NotifyTo).Count) { $a += '-NotifyTo'; $a += (@($NotifyTo) -join ',') }
+    if ($LogDir) { $a += '-LogDirectory'; $a += "`"$LogDir`"" }
+    $a -join ' '
+}
+
+function New-ReportTask {
+    $o = Get-ReportOptions
+    $time = $script:ui.ReportTimeBox.Text.Trim(); $at = [datetime]::MinValue
+    if (-not [datetime]::TryParseExact($time, 'HH:mm', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$at)) { throw "Time '$time' is not HH:mm (for example 07:00)." }
+    $mails = @($script:ui.ReportNotifyBox.Text -split '[,;\s]+' | Where-Object { $_ })
+    if (-not $mails) { throw 'Enter at least one e-mail address for the report.' }
+    foreach ($m in $mails) { if ($m -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') { throw "'$m' is not an e-mail address." } }
+    $only = [bool]$script:ui.ReportOnlyProblemsCheck.IsChecked
+    $taskArgs = Get-ReportTaskArguments -WarnDays $o.WarnDays -Endpoints $o.Endpoints -NotifyTo $mails -OnlyProblems:$only -LogDir (Split-Path $script:LogFile)
+    $me = "$env:USERDOMAIN\$env:USERNAME"
+    $existing = Get-ScheduledTask -TaskName $script:ReportTaskName -ErrorAction SilentlyContinue
+    $msg = "$(if ($existing) { 'Replace' } else { 'Create' }) the scheduled task '$($script:ReportTaskName)'?`n`n  When: daily at $($at.ToString('HH:mm')), as $me (password asked next), highest privileges`n  Arguments: $taskArgs`n`n" +
+    "It only reads: certificates, the Auth certificate, connector pins and what each server and endpoint serves, and e-mails $($mails -join ', ') $(if ($only) { 'when something expires within ' + $o.WarnDays + ' days or is wrong' } else { 'every day' })."
+    if (Test-DryRun) { $msg += "`n`n(DRY RUN - nothing will be changed)" }
+    if (-not (Confirm-Action $msg 'Certificate report task')) { Write-Log 'Cancelled.' WARN; return }
+    Invoke-Step "Register-ScheduledTask -TaskName '$($script:ReportTaskName)' -User $me -Password <asked, not logged> -RunLevel Highest -Trigger (daily $($at.ToString('HH:mm'))) -Action powershell.exe $taskArgs" {
+        Register-RenewTask -Name $script:ReportTaskName -Arguments $taskArgs -At $at -Description 'Daily certificate expiry report (ExchangeCertTool -Report). Read-only. Created by ExchangeCertTool.'
+        Write-Log "Scheduled task '$($script:ReportTaskName)' $(if ($existing) { 'replaced' } else { 'created' }). Start it once in Task Scheduler to receive a test e-mail$(if ($only) { ' (only if there is a problem)' })." OK
+    }
+}
+
+# -Report: read-only, no window. Exit code 0 = all OK, 1 = something expires soon or is wrong, 2 = the report failed.
+function Invoke-ExpiryReportRun {
+    $script:Unattended = $true
+    $script:ReportExitCode = 2; $level = 'FAILED'
+    try {
+        Assert-Exchange
+        Initialize-ServerState
+        $eps = @($ReportEndpoints | ForEach-Object { "$_" -split '[,;\s]+' } | Where-Object { $_ })
+        Write-Log "Certificate report for $(@($script:State.Servers.Keys).Count) mailbox server(s)$(if ($eps) { " and $($eps -join ', ')" }); warning below $WarnDays days."
+        $rows = Get-ExpiryReport -WarnDays $WarnDays -Endpoints $eps
+        $level = Write-ExpiryReport -Rows $rows -WarnDays $WarnDays
+        try { $rel = Get-LatestRelease; if ($rel.Version -and $rel.Version -gt (ConvertTo-ToolVersion $script:ToolVersion)) { Write-Log "ExchangeCertTool $($rel.Version) is available (this is $($script:ToolVersion)): $($rel.Page). Update from the GUI, tab 6." WARN } } catch { }
+        $script:ReportExitCode = if ($level -eq 'OK') { 0 } else { 1 }
+    }
+    catch { Write-Log "Certificate report failed: $($_.Exception.Message)" ERROR }
+    if (-not ($ReportOnlyProblems -and $level -eq 'OK')) { Send-RenewalReport -Subject "[ExchangeCertTool] Certificate report: $level on $env:COMPUTERNAME" }
+    else { Write-Log 'All OK - no e-mail (-ReportOnlyProblems).' }
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -3912,7 +4206,7 @@ function Get-RenewTaskOptions {
 function Get-RenewTaskCredential {
     if ($script:RenewTaskCred) { return $script:RenewTaskCred }   # kept in memory for this session only
     $me = "$env:USERDOMAIN\$env:USERNAME"
-    $c = Get-Credential -UserName $me -Message "Password of $me for the scheduled task. It must run as this user (the renewal settings are encrypted for it). The password goes to Windows Task Scheduler only - this tool never logs or saves it."
+    $c = Get-Credential -UserName $me -Message "Password of $me for the scheduled task. It must run as this user (the tool's settings and secrets are encrypted for it). The password goes to Windows Task Scheduler only - this tool never logs or saves it."
     if (-not $c) { throw 'Cancelled - no password entered.' }
     $u = "$($c.UserName)"; if ($u -notmatch '\\') { $u = "$env:USERDOMAIN\$u" }
     if ($u -ne $me) { throw "The task must run as $me (the user that saved the renewal settings), not $u." }
@@ -4352,6 +4646,46 @@ function Invoke-UnattendedRenewal {
           <DataGrid x:Name="OldGrid" SelectionMode="Extended" SelectionUnit="FullRow"/>
         </DockPanel>
       </TabItem>
+
+      <TabItem Header="6. Admin tools">
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+          <StackPanel Margin="8">
+            <TextBlock TextWrapping="Wrap" Foreground="DimGray" Margin="0,0,0,8"
+                       Text="Checks are read-only. Buttons ending in '...' change something: they ask first and follow Dry run (except the tool update, which only replaces this script file)."/>
+            <GroupBox Header="Certificate expiry report" Padding="6" Margin="0,0,0,8">
+              <StackPanel>
+                <TextBlock TextWrapping="Wrap" Text="Every certificate in use: Exchange certificates, the Auth certificate, connector pins, and what each server (443, 25) and each extra endpoint really serves."/>
+                <Grid Margin="0,6,0,0">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <Grid.RowDefinitions><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/></Grid.RowDefinitions>
+                  <TextBlock Grid.Row="0" Text="Extra endpoints (host or host:port; load balancer, Edge :25 ...):" VerticalAlignment="Center" Margin="0,0,8,4"/>
+                  <TextBox x:Name="ReportEndpointsBox" Grid.Row="0" Grid.Column="1" Margin="0,0,0,4"/>
+                  <TextBlock Grid.Row="1" Text="Warn when fewer days left:" VerticalAlignment="Center" Margin="0,0,8,4"/>
+                  <TextBox x:Name="ReportWarnDaysBox" Grid.Row="1" Grid.Column="1" Width="60" HorizontalAlignment="Left" Text="30" Margin="0,0,0,4"/>
+                  <TextBlock Grid.Row="2" Text="Daily task at (HH:mm) / e-mail to:" VerticalAlignment="Center" Margin="0,0,8,4"/>
+                  <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" Margin="0,0,0,4">
+                    <TextBox x:Name="ReportTimeBox" Width="60" Text="07:00"/>
+                    <TextBox x:Name="ReportNotifyBox" Width="320" Margin="8,0,0,0" ToolTip="One or more addresses, separated by ; or ,"/>
+                  </StackPanel>
+                  <CheckBox x:Name="ReportOnlyProblemsCheck" Grid.Row="3" Grid.Column="1" IsChecked="True" Content="E-mail only when something expires soon or is wrong"/>
+                </Grid>
+                <WrapPanel Margin="0,6,0,0">
+                  <Button x:Name="ReportRunButton" Content="Run report now" Margin="0,0,8,0"/>
+                  <Button x:Name="ReportTaskButton" Content="Create daily report task..."/>
+                </WrapPanel>
+              </StackPanel>
+            </GroupBox>
+            <!--TOOLS-MORE-->
+            <GroupBox Header="Tool updates" Padding="6" Margin="0,0,0,8">
+              <StackPanel>
+                <TextBlock x:Name="ToolVersionText" TextWrapping="Wrap"/>
+                <CheckBox x:Name="UpdateAtStartCheck" Content="Check for updates when the tool starts" Margin="0,6,0,0"/>
+                <Button x:Name="UpdateCheckButton" Content="Check for updates now" HorizontalAlignment="Left" Margin="0,6,0,0"/>
+              </StackPanel>
+            </GroupBox>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
     </TabControl>
 
     <GridSplitter Grid.Row="2" HorizontalAlignment="Stretch" VerticalAlignment="Center" Height="4"/>
@@ -4376,7 +4710,7 @@ function New-MainWindow {
 }
 
 $script:ActionButtons = 'ReloadServersButton', 'RefreshButton', 'BrowseButton', 'ValidateButton', 'LoadAcmeButton', 'UseInstalledButton', 'RefreshInstalledButton', 'ImportButton', 'EnableButton', 'ConnectorPreviewButton', 'ConnectorUpdateButton', 'VerifyButton', 'LoadOldButton', 'RemoveButton',
-'AuthRenewButton', 'CsrCreateButton', 'CsrCompleteButton', 'RollbackButton', 'EdgePackageButton', 'HaproxyPackageButton', 'AuthUploadButton', 'HybridAppCheckButton', 'HybridAppSetupButton', 'ExoCheckButton', 'ExoUpdateButton', 'LeTaskCreateButton', 'LeTaskTestButton', 'RestartButton',
+'AuthRenewButton', 'CsrCreateButton', 'CsrCompleteButton', 'RollbackButton', 'EdgePackageButton', 'HaproxyPackageButton', 'AuthUploadButton', 'HybridAppCheckButton', 'HybridAppSetupButton', 'ReportRunButton', 'ReportTaskButton', 'UpdateCheckButton', 'ExoCheckButton', 'ExoUpdateButton', 'LeTaskCreateButton', 'LeTaskTestButton', 'RestartButton',
 'LeInstallModuleButton', 'LeRecheckModuleButton', 'LeZeroSslEabButton', 'LeCfTestButton', 'LeFillCertButton', 'LeFillNamesButton', 'LePluginParamsButton', 'LeTestHttpButton', 'LeRequestButton', 'LeCheckDnsButton', 'LeContinueButton', 'LeCleanupButton'
 
 function Invoke-UiAction {
@@ -4435,6 +4769,15 @@ function Register-UiEvents {
     $ui.AuthUploadButton.Add_Click({ Invoke-UiAction 'Upload Auth certificate' { Invoke-UploadAuthToEntra } })
     $ui.HybridAppCheckButton.Add_Click({ Invoke-UiAction 'Check hybrid app' { Invoke-CheckHybridApp } })
     $ui.HybridAppSetupButton.Add_Click({ Invoke-UiAction 'Set up dedicated hybrid app' { Invoke-SetupHybridApp } })
+    $ui.ReportRunButton.Add_Click({ Invoke-UiAction 'Certificate report' { Invoke-ExpiryReportUi } })
+    $ui.ReportTaskButton.Add_Click({ Invoke-UiAction 'Certificate report task' { New-ReportTask } })
+    $ui.UpdateCheckButton.Add_Click({ Invoke-UiAction 'Check for updates' { Invoke-UpdateCheck } })
+    $ts = Get-ToolSettings
+    $ui.ToolVersionText.Text = "This is ExchangeCertTool $($script:ToolVersion) ($($script:ToolPath)). Updates come from the GitHub releases of $($script:UpdateRepo)."
+    $ui.UpdateAtStartCheck.IsChecked = [bool]$ts.CheckUpdates
+    if (@($ts.ReportEndpoints).Count) { $ui.ReportEndpointsBox.Text = (@($ts.ReportEndpoints) -join ', ') }
+    if ($ts.ReportWarnDays) { $ui.ReportWarnDaysBox.Text = "$($ts.ReportWarnDays)" }
+    $ui.UpdateAtStartCheck.Add_Click({ $s = Get-ToolSettings; $s.CheckUpdates = [bool]$script:ui.UpdateAtStartCheck.IsChecked; Save-ToolSettings $s; Write-Log "Update check at start: $(if ($s.CheckUpdates) { 'on' } else { 'off' })." })
     $ui.ExoCheckButton.Add_Click({ Invoke-UiAction 'Exchange Online connectors' { [void](Get-ExoConnectorPlanLive) } })
     $ui.ExoUpdateButton.Add_Click({ Invoke-UiAction 'Step D' { Invoke-UpdateExoConnectors } })
     $ui.LeTaskCreateButton.Add_Click({ Invoke-UiAction 'Renewal task' { New-RenewTask } })
@@ -4499,7 +4842,7 @@ if ($LoadOnly) {
     return
 }
 
-Write-Log "Exchange Certificate Swap started by $env:USERDOMAIN\$env:USERNAME on $env:COMPUTERNAME. Log: $script:LogFile"
+Write-Log "ExchangeCertTool $($script:ToolVersion) - Exchange Certificate Swap started by $env:USERDOMAIN\$env:USERNAME on $env:COMPUTERNAME. Log: $script:LogFile"
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { Write-Log 'Not running elevated - Exchange certificate cmdlets may fail. Use "Run as administrator".' WARN }
 
@@ -4520,6 +4863,12 @@ if (-not (Test-ExchangeAvailable)) {
 }
 if (Test-ExchangeAvailable) { Write-Log 'Exchange cmdlets available.' OK }
 
+if ($Report) {
+    Invoke-ExpiryReportRun
+    Write-Log "Report run finished (exit code $script:ReportExitCode). Log: $script:LogFile"
+    exit $script:ReportExitCode
+}
+
 if ($Renew) {
     Invoke-UnattendedRenewal
     Write-Log "Renewal run finished (exit code $script:RenewExitCode). Log: $script:LogFile"
@@ -4530,5 +4879,8 @@ New-MainWindow
 $script:ui.LogBox.Text = (Get-Content -LiteralPath $script:LogFile -Raw)
 Register-UiEvents
 Update-ModeBanner
+if ((Get-ToolSettings).CheckUpdates) {
+    $script:Window.Add_ContentRendered({ Invoke-UiAction 'Update check' { Invoke-UpdateCheck -Startup } })
+}
 [void]$script:Window.ShowDialog()
 Write-Log 'Tool closed.'

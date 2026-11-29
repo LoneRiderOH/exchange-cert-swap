@@ -115,6 +115,7 @@ $script:CfTokenFile = Join-Path $tmp 'cf.dpapi'
 $script:RenewalProfileFile = Join-Path $tmp 'renewal.json'
 $script:AuthRotationFile = Join-Path $tmp 'auth-rotation.json'   # never the real %LOCALAPPDATA%
 $script:HybridAppScriptPath = Join-Path $tmp 'hybridapp\ConfigureExchangeHybridApplication.ps1'
+$script:SettingsFile = Join-Path $tmp 'settings.json'
 $env:POSHACME_HOME = Join-Path $tmp 'pa'   # empty: keeps the real Posh-ACME folder out of the tests
 New-Item -ItemType Directory -Path $env:POSHACME_HOME | Out-Null
 $logText = { Get-Content -LiteralPath $script:LogFile -Raw }
@@ -906,6 +907,118 @@ Assert-That 'POP/IMAP: names already on the certificate and services unchanged -
 $mark = (& $logText).Length
 Set-PopImapCertificateName -Server 'EX01' -ServicesChanged $true
 Assert-That 'POP/IMAP: restart when the certificate was just enabled for POP/IMAP' ((& $logText).Substring($mark) -match '\[DRY RUN\] Restart the running POP3/IMAP4')
+
+# ---------------------------------------------------------------------------------------------
+# Certificate expiry report (tab 6 and -Report)
+# ---------------------------------------------------------------------------------------------
+Reset-MockOrg; Update-Inventory
+$Org.Receive['EX02'] += [pscustomobject]@{ Identity = 'EX02\Partner TLS'; TlsCertificateName = '<I>CN=Gone CA<S>CN=gone.contoso.com'; Bindings = @('0.0.0.0:2526'); TransportRole = 'FrontendTransport'; Fqdn = 'gone.contoso.com' }
+$rows = Get-ExpiryReport -WarnDays 30 -Endpoints @('lb.contoso.com')
+$r = { param($item) @($rows | Where-Object { $_.Item -like $item }) }
+Assert-That 'report: IIS certificate with 10 days left = WARN, listed once for both servers' (@(& $r 'CN=mail.contoso.com').Count -eq 1 -and (& $r 'CN=mail.contoso.com')[0].Status -eq 'WARN' -and (& $r 'CN=mail.contoso.com')[0].Where -eq 'EX01, EX02')
+Assert-That 'report: Auth certificate listed (OK), self-signed and unused certificates left out' ((& $r 'Auth certificate (current)')[0].Status -eq 'OK' -and -not (& $r 'CN=EX01') -and -not (& $r 'CN=legacy.contoso.com'))
+Assert-That 'report: connector pinned to a certificate that is not installed = CRITICAL' ((& $r 'Receive connector EX02\Partner TLS')[0].Status -eq 'CRITICAL' -and (& $r 'Send connector Outbound to Office 365')[0].Status -eq 'WARN')
+Assert-That 'report: served certificate checked on 443 and 25 of each server and on the extra endpoint (default port 443)' ((& $r 'Served on ex01.contoso.local:443')[0].Status -eq 'WARN' -and @(& $r 'Served on ex02.contoso.local:25').Count -eq 1 -and @(& $r 'Served on lb.contoso.com:443').Count -eq 1)
+Assert-That 'report: overall level is the worst item' ((Get-ReportLevel $rows) -eq 'CRITICAL' -and (Get-ExpiryStatus -Days 45 -WarnDays 30) -eq 'OK' -and (Get-ExpiryStatus -Days 3 -WarnDays 30) -eq 'CRITICAL' -and (Get-ExpiryStatus -Days -1 -WarnDays 30) -eq 'EXPIRED')
+
+$global:Mail = New-Object System.Collections.Generic.List[object]
+function Send-MailMessage { param($SmtpServer, $From, $To, $Subject, $Body, $Encoding, $ErrorAction) $Mail.Add(@{ To = $To; Subject = $Subject; Body = $Body }) }
+$global:Rel = [pscustomobject]@{ Version = [version]'9.9.9'; Tag = 'v9.9.9'; Notes = 'notes'; Page = 'https://github.com/x/releases/v9.9.9'; Url = 'https://example/ExchangeCertTool.ps1'; ShaUrl = 'https://example/ExchangeCertTool.ps1.sha256' }
+function Get-LatestRelease { if ($global:RelFail) { throw 'no internet' }; $global:Rel }
+$NotifyTo = @('ops@contoso.com,boss@contoso.com'); $ReportOnlyProblems = $true; $WarnDays = 30; $ReportEndpoints = @()
+Invoke-ExpiryReportRun
+Assert-That '-Report: problems e-mailed to both addresses (split), exit code 1, newer tool version mentioned' ($Mail.Count -eq 1 -and $Mail[0].Subject -eq "[ExchangeCertTool] Certificate report: CRITICAL on $env:COMPUTERNAME" -and @($Mail[0].To).Count -eq 2 -and $script:ReportExitCode -eq 1 -and $Mail[0].Body -match 'ExchangeCertTool 9\.9\.9 is available')
+Reset-MockOrg
+foreach ($s in 'EX01', 'EX02') { ($Org.Certs[$s] | Where-Object Thumbprint -eq 'OLD1').NotAfter = (Get-Date).AddDays(200) }
+$Mail.Clear()
+Invoke-ExpiryReportRun
+Assert-That '-Report -ReportOnlyProblems: all OK = no e-mail, exit code 0' ($Mail.Count -eq 0 -and $script:ReportExitCode -eq 0)
+$ReportOnlyProblems = $false; $Mail.Clear()
+Invoke-ExpiryReportRun
+Assert-That '-Report without -ReportOnlyProblems: OK report e-mailed too' ($Mail.Count -eq 1 -and $Mail[0].Subject -match 'Certificate report: OK')
+$NotifyTo = $null; $ReportOnlyProblems = $false
+Reset-MockOrg; Update-ServerList; Update-Inventory
+
+$global:Shown = $null
+function Show-InfoBox { param($Message, $Title, $Icon) $global:Shown = @{ Message = $Message; Icon = $Icon; Title = $Title } }
+$script:ui.ReportEndpointsBox.Text = 'lb.contoso.com:443, edge01.contoso.com:25'; $script:ui.ReportWarnDaysBox.Text = '21'
+Invoke-ExpiryReportUi
+$saved = Get-ToolSettings
+Assert-That 'report (GUI): summary shown, endpoints and warn days remembered in settings.json' ($global:Shown.Title -eq 'Certificate report' -and $global:Shown.Message -match 'Result: WARNING' -and (@($saved.ReportEndpoints) -join ',') -eq 'lb.contoso.com:443,edge01.contoso.com:25' -and $saved.ReportWarnDays -eq 21)
+$script:ui.ReportWarnDaysBox.Text = 'abc'
+$e = $null; try { Invoke-ExpiryReportUi } catch { $e = $_.Exception.Message }
+Assert-That 'report (GUI): invalid warn days refused' ($e -match 'must be a number')
+$script:ui.ReportWarnDaysBox.Text = '30'
+
+$global:Reg = New-Object System.Collections.Generic.List[object]
+$me = "$env:USERDOMAIN\$env:USERNAME"
+function Get-Credential { param($UserName, $Message) New-Object System.Management.Automation.PSCredential($me, (ConvertTo-SecureString 'Sup3r-secret' -AsPlainText -Force)) }
+function New-ScheduledTaskAction { param($Execute, $Argument, $WorkingDirectory) [pscustomobject]@{ Arguments = $Argument } }
+function New-ScheduledTaskTrigger { param([switch]$Daily, $At) [pscustomobject]@{ At = $At } }
+function New-ScheduledTaskSettingsSet { param([switch]$StartWhenAvailable, $ExecutionTimeLimit, $MultipleInstances) [pscustomobject]@{} }
+function Register-ScheduledTask { param($TaskName, $Action, $Trigger, $Settings, $RunLevel, $User, $Password, $Description, [switch]$Force, $ErrorAction) $global:Reg.Add([pscustomobject]@{ Name = $TaskName; Args = $Action.Arguments; User = $User; At = $Trigger.At }) }
+function Get-ScheduledTask { param($TaskName, $ErrorAction) }
+$script:RenewTaskCred = $null
+$script:ui.ReportNotifyBox.Text = 'ops@contoso.com'; $script:ui.ReportTimeBox.Text = '07:30'; $script:ui.ReportOnlyProblemsCheck.IsChecked = $true
+$script:ui.DryRunCheck.IsChecked = $true; $mark = (& $logText).Length
+New-ReportTask
+Assert-That 'report task (dry run): logged, nothing registered' ((& $logText).Substring($mark) -match "\[DRY RUN\] Register-ScheduledTask -TaskName 'ExchangeCertTool certificate report'.*-Report -WarnDays 30 -ReportEndpoints lb\.contoso\.com:443,edge01\.contoso\.com:25 -ReportOnlyProblems -NotifyTo ops@contoso\.com" -and $Reg.Count -eq 0)
+$script:ui.DryRunCheck.IsChecked = $false
+New-ReportTask
+Assert-That 'report task: registered daily 07:30 as the current user with -Report, password never logged' ($Reg.Count -eq 1 -and $Reg[0].Name -eq 'ExchangeCertTool certificate report' -and $Reg[0].User -eq $me -and $Reg[0].At.ToString('HH:mm') -eq '07:30' -and $Reg[0].Args -match '-Report -WarnDays 30' -and (& $logText) -notmatch 'Sup3r-secret')
+$script:ui.ReportNotifyBox.Text = ''
+$e = $null; try { New-ReportTask } catch { $e = $_.Exception.Message }
+Assert-That 'report task: an e-mail address is required' ($e -match 'at least one e-mail address')
+Remove-Item function:Get-Credential, function:New-ScheduledTaskAction, function:New-ScheduledTaskTrigger, function:New-ScheduledTaskSettingsSet, function:Register-ScheduledTask, function:Get-ScheduledTask, function:Send-MailMessage
+$script:RenewTaskCred = $null; $script:ui.DryRunCheck.IsChecked = $true
+
+# ---------------------------------------------------------------------------------------------
+# Self-update from GitHub releases (GitHub is mocked; the install runs for real on a copy of the script)
+# ---------------------------------------------------------------------------------------------
+$upd = Join-Path $tmp 'upd'; New-Item -ItemType Directory -Path $upd | Out-Null
+$realToolPath = $script:ToolPath
+$script:ToolPath = Join-Path $upd 'ExchangeCertTool.ps1'
+Copy-Item -LiteralPath $realToolPath -Destination $script:ToolPath
+$origText = Get-Content -LiteralPath $script:ToolPath -Raw
+$newText = $origText -replace "\`$script:ToolVersion = '[\d.]+'", "`$script:ToolVersion = '9.9.9'"
+$srv = Join-Path $upd 'server'; New-Item -ItemType Directory -Path $srv | Out-Null
+[IO.File]::WriteAllText((Join-Path $srv 'ExchangeCertTool.ps1'), $newText)
+$goodSha = (Get-FileHash -LiteralPath (Join-Path $srv 'ExchangeCertTool.ps1') -Algorithm SHA256).Hash
+Set-Content -LiteralPath (Join-Path $srv 'ExchangeCertTool.ps1.sha256') -Value "$goodSha  ExchangeCertTool.ps1"
+function Invoke-WebRequest { param($Uri, $OutFile, [switch]$UseBasicParsing, $TimeoutSec, $ErrorAction) Copy-Item -LiteralPath (Join-Path $srv (Split-Path $Uri -Leaf)) -Destination $OutFile }
+$global:Answer = 'Yes'; $global:Prompts = 0
+function Show-UpdatePrompt { param($Message) $global:Prompts++; $global:LastPrompt = $Message; $global:Answer }
+$global:Rel.Version = [version]$script:ToolVersion
+$global:Shown = $null
+Invoke-UpdateCheck
+Assert-That 'update: same version -> "latest version", no prompt' ($Prompts -eq 0 -and $global:Shown.Message -match 'is the latest version')
+$global:Rel.Version = [version]'9.9.9'
+Set-Content -LiteralPath (Join-Path $srv 'ExchangeCertTool.ps1.sha256') -Value ('0' * 64)
+$e = $null; try { Invoke-UpdateCheck } catch { $e = $_.Exception.Message }
+Assert-That 'update: SHA-256 mismatch -> refused, script unchanged, no backup' ($e -match 'SHA-256 mismatch' -and (Get-Content -LiteralPath $script:ToolPath -Raw) -eq $origText -and -not (Get-ChildItem -LiteralPath $upd -Filter '*.bak'))
+Set-Content -LiteralPath (Join-Path $srv 'ExchangeCertTool.ps1.sha256') -Value "$goodSha  ExchangeCertTool.ps1"
+$global:Rel.Version = [version]'9.9.8'
+$e = $null; try { Invoke-UpdateCheck } catch { $e = $_.Exception.Message }
+Assert-That 'update: file whose version string differs from the release -> refused' ($e -match 'is not version 9\.9\.8' -and (Get-Content -LiteralPath $script:ToolPath -Raw) -eq $origText)
+$global:Rel.Version = [version]'9.9.9'; $mark = (& $logText).Length
+Invoke-UpdateCheck
+$bak = "$($script:ToolPath).v$($script:ToolVersion).bak"
+Assert-That 'update: verified file installed, previous version kept as .bak, rollback command logged' ((Get-Content -LiteralPath $script:ToolPath -Raw) -eq $newText -and (Test-Path -LiteralPath $bak) -and (Get-Content -LiteralPath $bak -Raw) -eq $origText -and (& $logText).Substring($mark) -match 'Rollback: Copy-Item .*\.bak' -and $global:LastPrompt -match 'notes')
+Copy-Item -LiteralPath $bak -Destination $script:ToolPath -Force
+$global:Answer = 'Cancel'
+Invoke-UpdateCheck
+$global:Prompts = 0; $mark = (& $logText).Length
+Invoke-UpdateCheck -Startup
+Assert-That 'update: "skip this version" is remembered at start, "Check for updates" still offers it' ((Get-ToolSettings).SkipVersion -eq '9.9.9' -and $Prompts -eq 0 -and (& $logText).Substring($mark) -match 'you chose to skip it')
+Invoke-UpdateCheck
+Assert-That 'update: manual check still prompts for a skipped version' ($Prompts -eq 1)
+$global:RelFail = $true; $mark = (& $logText).Length
+Invoke-UpdateCheck -Startup
+$e = $null; try { Invoke-UpdateCheck } catch { $e = $_.Exception.Message }
+Assert-That 'update: GitHub unreachable -> quiet at start, error on manual check' ((& $logText).Substring($mark) -match 'Update check skipped' -and $e -match 'Could not check for updates')
+$global:RelFail = $false
+$script:ToolPath = $realToolPath
+Remove-Item function:Invoke-WebRequest, function:Show-UpdatePrompt, function:Get-LatestRelease, function:Show-InfoBox
 
 # ---------------------------------------------------------------------------------------------
 Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
