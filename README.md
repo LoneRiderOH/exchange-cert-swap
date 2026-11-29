@@ -1,5 +1,7 @@
 # Exchange Certificate Swap
 
+[![CI](https://github.com/LoneRiderOH/exchange-cert-swap/actions/workflows/ci.yml/badge.svg)](https://github.com/LoneRiderOH/exchange-cert-swap/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/LoneRiderOH/exchange-cert-swap)](https://github.com/LoneRiderOH/exchange-cert-swap/releases/latest)
+
 A single-file PowerShell **WPF GUI** for replacing the public IIS/SMTP certificate on on-premises **Exchange Server 2016, 2019 and Subscription Edition** mailbox servers. The certificate can come from:
 - a PFX file;
 - a CSR completed by a commercial or internal CA;
@@ -600,6 +602,31 @@ It prints PASS/FAIL per check and exits with 1 if any check fails:
 ```powershell
 powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\tests\Test-ExchangeCertTool.ps1
 ```
+
+### Static analysis
+
+`tests\Invoke-Lint.ps1` runs [PSScriptAnalyzer](https://github.com/PowerShell/PSScriptAnalyzer) on `ExchangeCertTool.ps1` with `PSScriptAnalyzerSettings.psd1`, and installs the module for the current user if it's missing. All rules run except a few that are listed in the settings file, each with the reason. Any remaining error or warning makes it exit with 1. A deliberate exception in the code is marked with a `SuppressMessageAttribute` that states its justification.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-Lint.ps1
+```
+
+### Continuous integration and releases
+
+- **CI** (`.github/workflows/ci.yml`): every push and pull request runs the static analysis and the test suite on a GitHub Windows machine with Windows PowerShell 5.1. The badge at the top shows the result.
+- **Releases** (`.github/workflows/release.yml`): set `$script:ToolVersion` in the script, commit, then push a tag with the same version:
+
+  ```powershell
+  git tag -a v1.0.3 -m "What changed (becomes the release notes)"
+  git push origin v1.0.3
+  ```
+
+  The workflow:
+  1. runs CI;
+  2. refuses a tag that doesn't match `$script:ToolVersion`;
+  3. checks that the script parses;
+  4. publishes `ExchangeCertTool.ps1` and `ExchangeCertTool.ps1.sha256`, the two files the [self-update](#updates) reads;
+  5. downloads them again to verify the hash.
 
 For your own experiments, dot-source the script with `-LoadOnly`. This defines the functions and builds the window without connecting to Exchange or showing it, so you can supply mock Exchange cmdlets:
 

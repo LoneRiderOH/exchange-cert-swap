@@ -469,8 +469,12 @@ else {
 exec 2>&1
 set -u
 D="$1"; cd "$D"
-openssl req -x509 -newkey rsa:2048 -nodes -keyout k.pem -out c.pem -subj /CN=mail.contoso.com -days 2 >/dev/null 2>&1
-openssl pkcs12 -export -inkey k.pem -in c.pem -out certificate.pfx -passout pass:t3st >/dev/null 2>&1
+# Use Git's own openssl (CI machines can have other openssl builds first on PATH, without a config for 'req').
+for g in /mingw64/bin /usr/bin; do if [ -x "$g/openssl" ] || [ -x "$g/openssl.exe" ]; then export PATH="$g:$PATH"; break; fi; done
+echo "openssl=$(command -v openssl) $(openssl version 2>&1)"
+openssl req -x509 -newkey rsa:2048 -nodes -keyout k.pem -out c.pem -subj /CN=mail.contoso.com -days 2 >gen.log 2>&1 || { echo "openssl req failed:"; cat gen.log; }
+openssl pkcs12 -export -inkey k.pem -in c.pem -out certificate.pfx -passout pass:t3st >>gen.log 2>&1 || { echo "openssl pkcs12 failed:"; cat gen.log; }
+rm -f gen.log
 rm -f k.pem
 FP="$(openssl x509 -in c.pem -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':')"
 # Windows test host only: Git bash maps %TEMP% to /tmp, which Git's native openssl.exe cannot open - use C:/ paths
