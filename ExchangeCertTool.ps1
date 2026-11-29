@@ -1838,25 +1838,28 @@ function Test-MicrosoftSignature {
     [pscustomobject]@{ Ok = ("$($sig.Status)" -eq 'Valid' -and $subject -match '(^|,\s*)O=Microsoft Corporation(\s*,|$)'); Status = "$($sig.Status)"; Signer = $subject }
 }
 
-function Get-HybridAppScript {
-    $path = $script:HybridAppScriptPath
+function Get-SignedMicrosoftScript {
+    param([Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][string]$Path)
+    $path = $Path
     $fresh = (Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path).LastWriteTime -gt (Get-Date).AddDays(-7))
     if (-not $fresh) {
         New-Item -ItemType Directory -Path (Split-Path $path) -Force | Out-Null
         $tmp = "$path.download"
-        Write-Log "Downloading $($script:HybridAppScriptUrl)"
+        Write-Log "Downloading $($Url)"
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -Uri $script:HybridAppScriptUrl -OutFile $tmp -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+        Invoke-WebRequest -Uri $Url -OutFile $tmp -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
         Move-Item -LiteralPath $tmp -Destination $path -Force
     }
     $sig = Test-MicrosoftSignature -Path $path
     if (-not $sig.Ok) {
         Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-        throw "ConfigureExchangeHybridApplication.ps1 does not have a valid Microsoft signature (status: $($sig.Status), signer: $($sig.Signer)). It was deleted and NOT run."
+        throw "$(Split-Path $path -Leaf) does not have a valid Microsoft signature (status: $($sig.Status), signer: $($sig.Signer)). It was deleted and NOT run."
     }
-    Write-Log "ConfigureExchangeHybridApplication.ps1: Microsoft signature valid ($($sig.Signer -replace ',.*$', ''))." OK
+    Write-Log "$(Split-Path $path -Leaf): Microsoft signature valid ($($sig.Signer -replace ',.*$', ''))." OK
     $path
 }
+
+function Get-HybridAppScript { Get-SignedMicrosoftScript -Url $script:HybridAppScriptUrl -Path $script:HybridAppScriptPath }
 
 # Public part of an installed Exchange certificate as DER bytes, from the first server that has it.
 function Get-ExchangeCertPublicBytes {
@@ -2091,23 +2094,28 @@ function Get-RemoteRoutingDomain {
     try { "$(@(Get-AcceptedDomain -ErrorAction Stop | Where-Object { "$($_.DomainName)" -like '*.mail.onmicrosoft.com' })[0].DomainName)" } catch { '' }
 }
 
-# Starts Microsoft's script in a new window; -Ems loads the Exchange Management Shell there first.
-function Start-HybridAppScriptWindow {
-    param([Parameter(Mandatory)][string]$Arguments, [string]$Title = 'ConfigureExchangeHybridApplication', [switch]$Ems)
+# Runs command lines in a new PowerShell window; -Ems loads the Exchange Management Shell there first.
+function Start-ScriptWindow {
+    param([Parameter(Mandatory)][string[]]$Commands, [string]$Title = 'ExchangeCertTool', [switch]$Ems, [string]$WorkDir)
     $q = { param([string]$s) "'" + ($s -replace "'", "''") + "'" }
-    $script = Get-HybridAppScript
     $lines = @("`$host.UI.RawUI.WindowTitle = $(& $q $Title)")
     if ($Ems) {
         if (-not $env:ExchangeInstallPath) { throw 'ExchangeInstallPath is not set: this is not an Exchange server, so the Exchange Management Shell cannot be loaded in the new window.' }
         $re = Join-Path $env:ExchangeInstallPath 'bin\RemoteExchange.ps1'
         $lines += ". $(& $q $re); Connect-ExchangeServer -auto -ClientApplication:ManagementShell"
     }
-    $lines += "Set-Location $(& $q (Split-Path $script))"
-    $lines += "& $(& $q $script) $Arguments"
-    $lines += "Write-Host ''; Write-Host 'Finished. Check the output above (the debug log is next to the script), then close this window.' -ForegroundColor Cyan"
+    if ($WorkDir) { $lines += "Set-Location $(& $q $WorkDir)" }
+    $lines += $Commands
+    $lines += "Write-Host ''; Write-Host 'Finished. Check the output above, then close this window.' -ForegroundColor Cyan"
     $body = $lines -join "`n"
     Write-Log "Starting a new PowerShell window: $($body -replace "`n", ' ; ')" CMD
     Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoProfile', '-NoExit', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body))) | Out-Null
+}
+
+function Start-HybridAppScriptWindow {
+    param([Parameter(Mandatory)][string]$Arguments, [string]$Title = 'ConfigureExchangeHybridApplication', [switch]$Ems)
+    $script = Get-HybridAppScript
+    Start-ScriptWindow -Commands @("& '$($script -replace "'", "''")' $Arguments") -Title $Title -Ems:$Ems -WorkDir (Split-Path $script)
 }
 
 function Enable-HybridAppOverride {
@@ -3890,6 +3898,413 @@ function Send-RenewalReport {
 }
 
 # ---------------------------------------------------------------------------------------------
+# Exchange URLs (namespace) - tab 6. Sets InternalUrl/ExternalUrl of OWA, ECP, EWS, OAB, ActiveSync and MAPI,
+# the Autodiscover SCP and the Outlook Anywhere host names to names on the certificate. URLs that are already
+# on the certificate are left alone; empty ExternalUrls only on request. Never the PowerShell virtual directory.
+# ---------------------------------------------------------------------------------------------
+$script:UrlObjects = @(
+    @{ Short = 'OWA'; Get = 'Get-OwaVirtualDirectory'; Set = 'Set-OwaVirtualDirectory'; Path = '/owa' }
+    @{ Short = 'ECP'; Get = 'Get-EcpVirtualDirectory'; Set = 'Set-EcpVirtualDirectory'; Path = '/ecp' }
+    @{ Short = 'EWS'; Get = 'Get-WebServicesVirtualDirectory'; Set = 'Set-WebServicesVirtualDirectory'; Path = '/EWS/Exchange.asmx' }
+    @{ Short = 'OAB'; Get = 'Get-OabVirtualDirectory'; Set = 'Set-OabVirtualDirectory'; Path = '/OAB' }
+    @{ Short = 'ActiveSync'; Get = 'Get-ActiveSyncVirtualDirectory'; Set = 'Set-ActiveSyncVirtualDirectory'; Path = '/Microsoft-Server-ActiveSync' }
+    @{ Short = 'MAPI'; Get = 'Get-MapiVirtualDirectory'; Set = 'Set-MapiVirtualDirectory'; Path = '/mapi' }
+)
+
+function Test-InternalHostName { param([string]$HostName) $HostName -notmatch '\.' -or $HostName -match $script:LeInternalNamePattern }
+
+function Get-NamespaceCertNames {
+    if ($script:State.Validated -and @($script:State.NewNames).Count) { return @($script:State.NewNames | ForEach-Object { "$_".ToLowerInvariant() }) }
+    @(Get-CurrentIisCertificates | ForEach-Object { $_.Domains } | Where-Object { $_ } | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique)
+}
+
+function Get-UrlPlan {
+    param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$AutodiscoverName, [string[]]$CertNames, [string[]]$Servers, [switch]$FillEmptyExternal)
+    $rows = New-Object System.Collections.Generic.List[object]
+    $row = {
+        param($Server, $Object, $Setting, $Current, $Target, $SetCmd, $Identity, $Extra)
+        $curHost = if ($Setting -like 'OA *') { "$Current" } elseif ($Current) { try { ([uri]"$Current").Host } catch { '' } } else { '' }
+        $action = if (-not $Current) { if ($Setting -in 'ExternalUrl', 'OA ExternalHostname' -and -not $FillEmptyExternal) { 'leave' } else { 'set' } }
+        elseif ($curHost -and -not (Test-InternalHostName $curHost) -and (Test-HostCovered -HostName $curHost -CertNames $CertNames)) { 'ok' }
+        else { 'change' }
+        $why = switch ($action) {
+            'leave' { 'empty = not published externally (tick "Also fill empty external URLs" to set it)' }
+            'ok' { 'already a name on the certificate' }
+            'set' { 'empty' }
+            default { if (Test-InternalHostName $curHost) { "internal name $curHost - public CAs cannot issue it" } else { "$curHost is not on the certificate" } }
+        }
+        $rows.Add([pscustomobject]@{ Server = $Server; Object = $Object; Setting = $Setting; Current = "$Current"; Target = $(if ($action -in 'set', 'change') { $Target } else { '' })
+                Action = $action; Reason = $why; SetCmd = $SetCmd; Identity = $Identity; Extra = $Extra })
+    }
+    foreach ($s in $Servers) {
+        foreach ($o in $script:UrlObjects) {
+            try { $vds = @(& $o.Get -Server $s -ADPropertiesOnly -ErrorAction Stop) } catch { Write-Log "${s}: $($o.Get) failed: $($_.Exception.Message)" WARN; continue }
+            foreach ($v in $vds) {
+                foreach ($k in 'InternalUrl', 'ExternalUrl') {
+                    $cur = "$($v.$k)"
+                    $path = $o.Path; if ($cur) { try { $path = ([uri]$cur).AbsolutePath } catch { } }
+                    & $row $s $o.Short $k $cur "https://$Name$path" $o.Set "$($v.Identity)" $null
+                }
+            }
+        }
+        try {
+            $cas = Get-ClientAccessService -Identity $s -ErrorAction Stop
+            & $row $s 'Autodiscover' 'SCP (AutoDiscoverServiceInternalUri)' "$($cas.AutoDiscoverServiceInternalUri)" "https://$AutodiscoverName/Autodiscover/Autodiscover.xml" 'Set-ClientAccessService' $s $null
+        }
+        catch { Write-Log "${s}: Get-ClientAccessService failed: $($_.Exception.Message)" WARN }
+        if (Get-Command Get-OutlookAnywhere -ErrorAction SilentlyContinue) {
+            try {
+                foreach ($oa in @(Get-OutlookAnywhere -Server $s -ADPropertiesOnly -ErrorAction Stop)) {
+                    & $row $s 'Outlook Anywhere' 'OA InternalHostname' "$($oa.InternalHostname)" $Name 'Set-OutlookAnywhere' "$($oa.Identity)" $oa
+                    & $row $s 'Outlook Anywhere' 'OA ExternalHostname' "$($oa.ExternalHostname)" $Name 'Set-OutlookAnywhere' "$($oa.Identity)" $oa
+                }
+            }
+            catch { Write-Log "${s}: Get-OutlookAnywhere failed: $($_.Exception.Message)" WARN }
+        }
+    }
+    , $rows.ToArray()
+}
+
+function ConvertTo-PsLiteral { param($Value) if ($null -eq $Value -or "$Value" -eq '') { '$null' } else { "'" + ("$Value" -replace "'", "''") + "'" } }
+
+function Get-UrlChangeCommand {
+    param($Row, [switch]$Rollback)
+    $v = if ($Rollback) { ConvertTo-PsLiteral $Row.Current } else { ConvertTo-PsLiteral $Row.Target }
+    $id = ConvertTo-PsLiteral $Row.Identity
+    switch -Wildcard ($Row.Setting) {
+        'SCP*' { "Set-ClientAccessService -Identity $id -AutoDiscoverServiceInternalUri $v" }
+        'OA InternalHostname' { "Set-OutlookAnywhere -Identity $id -InternalHostname $v -InternalClientsRequireSsl `$$(Get-OaRequireSsl $Row 'Internal')" }
+        'OA ExternalHostname' { "Set-OutlookAnywhere -Identity $id -ExternalHostname $v -ExternalClientsRequireSsl `$$(Get-OaRequireSsl $Row 'External') -ExternalClientAuthenticationMethod $(Get-OaAuth $Row)" }
+        default { "$($Row.SetCmd) -Identity $id -$($Row.Setting) $v" }
+    }
+}
+function Get-OaRequireSsl { param($Row, [string]$Side) $x = "$($Row.Extra."${Side}ClientsRequireSsl")"; if ($x -eq 'False') { 'false' } else { 'true' } }
+function Get-OaAuth { param($Row) $x = "$($Row.Extra.ExternalClientAuthenticationMethod)"; if ($x) { $x } else { 'Negotiate' } }
+
+function Invoke-UrlChange {
+    param($Row)
+    $tgt = $Row.Target
+    switch -Wildcard ($Row.Setting) {
+        'InternalUrl' { & $Row.SetCmd -Identity $Row.Identity -InternalUrl $tgt -ErrorAction Stop }
+        'ExternalUrl' { & $Row.SetCmd -Identity $Row.Identity -ExternalUrl $tgt -ErrorAction Stop }
+        'SCP*' { Set-ClientAccessService -Identity $Row.Identity -AutoDiscoverServiceInternalUri $tgt -ErrorAction Stop }
+        'OA InternalHostname' { Set-OutlookAnywhere -Identity $Row.Identity -InternalHostname $tgt -InternalClientsRequireSsl ((Get-OaRequireSsl $Row 'Internal') -eq 'true') -ErrorAction Stop }
+        'OA ExternalHostname' { Set-OutlookAnywhere -Identity $Row.Identity -ExternalHostname $tgt -ExternalClientsRequireSsl ((Get-OaRequireSsl $Row 'External') -eq 'true') -ExternalClientAuthenticationMethod (Get-OaAuth $Row) -ErrorAction Stop }
+    }
+}
+
+function Get-UrlOptions {
+    $certNames = @(Get-NamespaceCertNames)
+    if (-not $certNames) { throw 'No certificate names: validate the new certificate on tab 2, or make sure a CA certificate is bound to IIS.' }
+    if (-not $script:ui.UrlNameBox.Text.Trim()) {
+        $plain = @($certNames | Where-Object { $_ -notmatch '^\*' -and $_ -notlike 'autodiscover.*' })
+        if ($plain) { $script:ui.UrlNameBox.Text = $plain[0] }
+    }
+    if (-not $script:ui.UrlAutodiscoverBox.Text.Trim()) {
+        $ad = @($certNames | Where-Object { $_ -like 'autodiscover.*' })
+        $script:ui.UrlAutodiscoverBox.Text = $(if ($ad) { $ad[0] } else { $script:ui.UrlNameBox.Text.Trim() })
+    }
+    $name = $script:ui.UrlNameBox.Text.Trim().ToLowerInvariant(); $adName = $script:ui.UrlAutodiscoverBox.Text.Trim().ToLowerInvariant()
+    if (-not $name) { throw 'Enter the namespace (for example mail.contoso.com).' }
+    foreach ($n in $name, $adName) {
+        if ($n -notmatch '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$') { throw "'$n' is not a host name." }
+        if (-not (Test-HostCovered -HostName $n -CertNames $certNames)) { throw "'$n' is not on the certificate ($($certNames -join ', ')). Clients would get certificate warnings." }
+    }
+    [pscustomobject]@{ Name = $name; Autodiscover = $adName; CertNames = $certNames; FillEmpty = [bool]$script:ui.UrlFillEmptyCheck.IsChecked }
+}
+
+function Write-UrlPlan {
+    param([object[]]$Plan)
+    foreach ($r in $Plan) {
+        $lvl = switch ($r.Action) { 'change' { 'WARN' } 'set' { 'WARN' } default { 'INFO' } }
+        Write-Log ('  {0,-6} {1}  {2} {3}: {4}{5}  ({6})' -f $r.Action.ToUpper(), $r.Server, $r.Object, $r.Setting, $(if ($r.Current) { $r.Current } else { '(empty)' }), $(if ($r.Target) { " -> $($r.Target)" }), $r.Reason) $lvl
+    }
+}
+
+function Invoke-UrlCheck {
+    Assert-Exchange
+    $o = Get-UrlOptions
+    $servers = @(Get-SelectedServers)
+    Write-Log "Exchange URLs (read-only) for $($servers -join ', '): namespace $($o.Name), Autodiscover $($o.Autodiscover); certificate names: $($o.CertNames -join ', ')"
+    $plan = Get-UrlPlan -Name $o.Name -AutodiscoverName $o.Autodiscover -CertNames $o.CertNames -Servers $servers -FillEmptyExternal:$o.FillEmpty
+    Write-UrlPlan $plan
+    $todo = @($plan | Where-Object { $_.Action -in 'set', 'change' })
+    $msg = if ($todo) { "$($todo.Count) of $($plan.Count) URL settings are not on the certificate. ""Fix URLs"" would change them:`n`n" + (($todo | Select-Object -First 20 | ForEach-Object { "$($_.Server) $($_.Object) $($_.Setting): $(if ($_.Current) { $_.Current } else { '(empty)' })" }) -join "`n") + $(if ($todo.Count -gt 20) { "`n... (all in the log)" }) }
+    else { "All $($plan.Count) URL settings use names on the certificate." }
+    Write-Log $(if ($todo) { "$($todo.Count) URL setting(s) to fix." } else { 'All URLs use names on the certificate.' }) $(if ($todo) { 'WARN' } else { 'OK' })
+    Show-InfoBox "$msg`n`nNothing was changed." 'Exchange URLs' $(if ($todo) { 'Warning' } else { 'Information' })
+}
+
+function Invoke-UrlFix {
+    Assert-Exchange
+    $o = Get-UrlOptions
+    $servers = @(Get-SelectedServers)
+    $plan = Get-UrlPlan -Name $o.Name -AutodiscoverName $o.Autodiscover -CertNames $o.CertNames -Servers $servers -FillEmptyExternal:$o.FillEmpty
+    $todo = @($plan | Where-Object { $_.Action -in 'set', 'change' })
+    if (-not $todo) { Write-Log 'All URLs already use names on the certificate - nothing to change.' OK; Show-InfoBox 'All URLs already use names on the certificate - nothing to change.' 'Fix URLs'; return }
+    $dns = @()
+    foreach ($n in @($o.Name, $o.Autodiscover) | Select-Object -Unique) {
+        try { $ips = @(Resolve-DnsName -Name $n -Type A -ErrorAction Stop | Where-Object { $_.IPAddress } | ForEach-Object { $_.IPAddress }); $dns += "  $n -> $(if ($ips) { $ips -join ', ' } else { '(no A record)' })" }
+        catch { $dns += "  $n -> DOES NOT RESOLVE from this server. Create an internal DNS record (split DNS) pointing to the load balancer or the servers before changing InternalUrl, or internal clients fail." }
+    }
+    $msg = "Change $($todo.Count) URL setting(s) on $($servers -join ', ') to $($o.Name) (Autodiscover: $($o.Autodiscover))?`n`n" +
+    (($todo | Select-Object -First 15 | ForEach-Object { "$($_.Server) $($_.Object) $($_.Setting): $(if ($_.Current) { $_.Current } else { '(empty)' }) -> $($_.Target)" }) -join "`n") + $(if ($todo.Count -gt 15) { "`n... (all in the log)" }) +
+    "`n`nDNS from this server:`n$($dns -join "`n")`n`nClients pick up the new URLs through Autodiscover (Outlook within hours). A rollback script with the old values is saved in the logs folder."
+    if (Test-DryRun) { $msg += "`n`n(DRY RUN - nothing will be changed)" }
+    if (-not (Confirm-Action $msg 'Fix Exchange URLs')) { Write-Log 'Cancelled.' WARN; return }
+    $rbFile = Join-Path (Split-Path $script:LogFile) ('Rollback-URLs_{0:yyyyMMdd_HHmmss}.ps1' -f (Get-Date))
+    $rb = New-Object System.Collections.Generic.List[string]
+    $rb.Add("# Rollback of 'Fix URLs' ($(Get-Date -Format s)). Run in the Exchange Management Shell.")
+    $fail = 0
+    foreach ($r in $todo) {
+        try {
+            Invoke-Step (Get-UrlChangeCommand $r) { Invoke-UrlChange $r }
+            $rb.Add((Get-UrlChangeCommand $r -Rollback))
+        }
+        catch { $fail++; Write-Log "$($r.Server) $($r.Object) $($r.Setting): $($_.Exception.Message)" ERROR }
+    }
+    if (Test-DryRun) { return }
+    if ($rb.Count -gt 1) { Set-Content -LiteralPath $rbFile -Value $rb -Encoding UTF8; Write-Log "Rollback script: $rbFile" CMD }
+    Write-Log "Fix URLs: $($todo.Count - $fail) changed, $fail failed. Check with ""Check URLs"" and tab 4 (Verify)." $(if ($fail) { 'WARN' } else { 'OK' })
+}
+
+# ---------------------------------------------------------------------------------------------
+# Server security - tab 6: TLS settings (Schannel + .NET) compared across servers, Extended Protection,
+# and Microsoft's Exchange Health Checker. Read-only; reads the registry and IIS configuration through remoting.
+# ---------------------------------------------------------------------------------------------
+$script:HealthCheckerUrl = 'https://github.com/microsoft/CSS-Exchange/releases/latest/download/HealthChecker.ps1'
+
+function Get-ServerTlsSettings {
+    param([Parameter(Mandatory)][string]$Server)
+    Invoke-Command -ComputerName (Get-ServerFqdn $Server) -ErrorAction Stop -ScriptBlock {
+        $r = [ordered]@{}
+        foreach ($pr in 'TLS 1.0', 'TLS 1.1', 'TLS 1.2', 'TLS 1.3') {
+            foreach ($side in 'Server', 'Client') {
+                $i = Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\$pr\$side" -ErrorAction SilentlyContinue
+                $r["$pr $side Enabled"] = if ($i -and $null -ne $i.Enabled) { [int64]$i.Enabled } else { $null }
+                $r["$pr $side DisabledByDefault"] = if ($i -and $null -ne $i.DisabledByDefault) { [int64]$i.DisabledByDefault } else { $null }
+            }
+        }
+        foreach ($k in 'Microsoft\.NETFramework\v4.0.30319', 'WOW6432Node\Microsoft\.NETFramework\v4.0.30319', 'Microsoft\.NETFramework\v2.0.50727', 'WOW6432Node\Microsoft\.NETFramework\v2.0.50727') {
+            $i = Get-ItemProperty -Path "HKLM:\SOFTWARE\$k" -ErrorAction SilentlyContinue
+            foreach ($v in 'SystemDefaultTlsVersions', 'SchUseStrongCrypto') { $r[".NET $($k -replace 'Microsoft\\.NETFramework\\', '') $v"] = if ($i -and $null -ne $i.$v) { [int64]$i.$v } else { $null } }
+        }
+        [pscustomobject]$r
+    }
+}
+
+# Effective state of a protocol side: $true/$false; $null keys = Windows default (TLS 1.2 on, 1.0/1.1 on before Windows Server 2025).
+function Get-TlsProtocolState {
+    param($Settings, [string]$Protocol, [string]$Side)
+    $en = $Settings."$Protocol $Side Enabled"; $dbd = $Settings."$Protocol $Side DisabledByDefault"
+    if ($en -eq 0 -or $dbd -eq 1) { return 'off' }
+    if ($null -eq $en -and $null -eq $dbd) { return 'default' }
+    'on'
+}
+
+function Get-TlsReport {
+    param([string[]]$Servers)
+    $rows = New-Object System.Collections.Generic.List[object]
+    $data = [ordered]@{}
+    foreach ($s in $Servers) {
+        try { $data[$s] = Get-ServerTlsSettings -Server $s }
+        catch { $rows.Add([pscustomobject]@{ Server = $s; Status = 'WARN'; Check = 'read'; Detail = "Could not read the registry (PowerShell remoting): $($_.Exception.Message)" }); continue }
+        $d = $data[$s]
+        foreach ($side in 'Server', 'Client') {
+            $st = Get-TlsProtocolState $d 'TLS 1.2' $side
+            $rows.Add([pscustomobject]@{ Server = $s; Status = $(if ($st -eq 'off') { 'FAIL' } else { 'OK' }); Check = "TLS 1.2 $side"; Detail = $(if ($st -eq 'off') { 'DISABLED - Exchange needs TLS 1.2' } else { "enabled ($st)" }) })
+            foreach ($old in 'TLS 1.0', 'TLS 1.1') {
+                $st = Get-TlsProtocolState $d $old $side
+                $rows.Add([pscustomobject]@{ Server = $s; Status = $(if ($st -eq 'off') { 'OK' } else { 'INFO' }); Check = "$old $side"; Detail = $(if ($st -eq 'off') { 'disabled' } else { "not disabled ($st). Microsoft recommends disabling TLS 1.0/1.1 once all clients and partners use TLS 1.2." }) })
+            }
+        }
+        foreach ($k in 'v4.0.30319', 'WOW6432Node\.NETFramework\v4.0.30319') {
+            foreach ($v in 'SystemDefaultTlsVersions', 'SchUseStrongCrypto') {
+                $key = ".NET $($k -replace '\\\.NETFramework', '') $v"
+                $val = $d.$key
+                $rows.Add([pscustomobject]@{ Server = $s; Status = $(if ($val -eq 1) { 'OK' } else { 'FAIL' }); Check = $key; Detail = $(if ($val -eq 1) { '1' } elseif ($null -eq $val) { 'not set - Exchange needs 1, otherwise .NET may use old TLS versions (hybrid, mail flow and load balancer failures)' } else { "$val - Exchange needs 1" }) })
+            }
+        }
+    }
+    if ($data.Count -gt 1) {
+        $first = @($data.Keys)[0]
+        foreach ($pp in $data[$first].PSObject.Properties) {
+            $vals = @($data.Keys | ForEach-Object { "$($data[$_].($pp.Name))" })
+            if (@($vals | Select-Object -Unique).Count -gt 1) {
+                $rows.Add([pscustomobject]@{ Server = '(all)'; Status = 'WARN'; Check = $pp.Name; Detail = 'differs between servers: ' + ((@($data.Keys) | ForEach-Object { "$_=$(if ("$($data[$_].($pp.Name))") { $data[$_].($pp.Name) } else { 'not set' })" }) -join ', ') + '. Different TLS settings behind one load balancer cause intermittent failures.' })
+            }
+        }
+    }
+    , $rows.ToArray()
+}
+
+# Extended Protection (token checking) from applicationHost.config, Outlook Anywhere SSL offloading.
+function Get-ServerEpSettings {
+    param([Parameter(Mandatory)][string]$Server)
+    Invoke-Command -ComputerName (Get-ServerFqdn $Server) -ErrorAction Stop -ScriptBlock {
+        $cfg = [xml](Get-Content -LiteralPath "$env:windir\System32\inetsrv\config\applicationHost.config" -Raw)
+        foreach ($loc in @($cfg.configuration.location)) {
+            $p = "$($loc.path)"
+            if ($p -notmatch '^(Default Web Site|Exchange Back End)/(OWA|ECP|EWS|Microsoft-Server-ActiveSync|OAB|mapi|Rpc|Autodiscover|PowerShell)$') { continue }
+            $ep = $loc.'system.webServer'.security.authentication.windowsAuthentication.extendedProtection
+            [pscustomobject]@{ Path = $p; TokenChecking = $(if ($ep -and "$($ep.tokenChecking)") { "$($ep.tokenChecking)" } else { 'None' }) }
+        }
+    }
+}
+
+function Get-EpReport {
+    param([string[]]$Servers, [string[]]$Endpoints)
+    $rows = New-Object System.Collections.Generic.List[object]
+    $on = @{}
+    foreach ($s in $Servers) {
+        try { $vd = @(Get-ServerEpSettings -Server $s) }
+        catch { $rows.Add([pscustomobject]@{ Server = $s; Status = 'WARN'; Check = 'Extended Protection'; Detail = "Could not read IIS configuration (PowerShell remoting): $($_.Exception.Message)" }); continue }
+        $req = @($vd | Where-Object { $_.TokenChecking -in 'Allow', 'Require' })
+        $on[$s] = [bool]$req
+        $rows.Add([pscustomobject]@{ Server = $s; Status = 'INFO'; Check = 'Extended Protection'; Detail = $(if ($req) { "ON on $($req.Count) of $($vd.Count) virtual directories ($((($vd | Group-Object TokenChecking | ForEach-Object { "$($_.Name): $($_.Count)" }) -join ', ')))" } else { "OFF (no token checking on $($vd.Count) virtual directories). It is on by default since Exchange 2019 CU14 and protects against NTLM relay - see Microsoft's ExchangeExtendedProtectionManagement.ps1." }) })
+        if ($req -and (Get-Command Get-OutlookAnywhere -ErrorAction SilentlyContinue)) {
+            try {
+                foreach ($oa in @(Get-OutlookAnywhere -Server $s -ADPropertiesOnly -ErrorAction Stop)) {
+                    if ("$($oa.SSLOffloading)" -eq 'True') { $rows.Add([pscustomobject]@{ Server = $s; Status = 'FAIL'; Check = 'SSL offloading'; Detail = "Outlook Anywhere has SSLOffloading `$true. Extended Protection does not support SSL offloading: Outlook fails to connect. Set-OutlookAnywhere -Identity '$($oa.Identity)' -SSLOffloading `$false" }) }
+                }
+            }
+            catch { }
+        }
+    }
+    if (@($on.Values | Select-Object -Unique).Count -gt 1) { $rows.Add([pscustomobject]@{ Server = '(all)'; Status = 'WARN'; Check = 'Extended Protection'; Detail = "ON on $((@($on.Keys | Where-Object { $on[$_] })) -join ', '), OFF on $((@($on.Keys | Where-Object { -not $on[$_] })) -join ', '). Use the same setting on all servers behind a load balancer." }) }
+    if ($on.Values -contains $true) {
+        $iis = @(Get-CurrentIisCertificates)
+        $thumbs = @($iis | ForEach-Object { "$($_.Thumbprint)" })
+        foreach ($e in @($Endpoints | Where-Object { $_ })) {
+            $h = "$e" -replace ':\d+$', ''; $port = if ("$e" -match ':(\d+)$') { [int]$Matches[1] } else { 443 }
+            if ($port -in 25, 587) { continue }
+            try {
+                $r = Get-RemoteTlsCertificate -HostName $h -Port $port -TimeoutMs 10000
+                $same = $thumbs -contains "$($r.Thumbprint)"
+                $rows.Add([pscustomobject]@{ Server = "${h}:$port"; Status = $(if ($same) { 'OK' } else { 'FAIL' }); Check = 'Load balancer certificate'; Detail = $(if ($same) { "serves the Exchange certificate $($r.Thumbprint)" } else { "serves $($r.Subject) ($($r.Thumbprint)), not the certificate on Exchange IIS ($($thumbs -join ', ')). With Extended Protection, Windows authentication through it fails unless it passes TLS through or uses the same certificate." }) })
+            }
+            catch { $rows.Add([pscustomobject]@{ Server = "${h}:$port"; Status = 'WARN'; Check = 'Load balancer certificate'; Detail = "no TLS answer: $($_.Exception.Message)" }) }
+        }
+    }
+    , $rows.ToArray()
+}
+
+function Write-CheckRows {
+    param([object[]]$Rows, [string]$Title)
+    $bad = @($Rows | Where-Object { $_.Status -in 'FAIL', 'WARN' })
+    Write-Log "${Title}: $(@($Rows).Count) check(s), $(@($Rows | Where-Object Status -eq 'FAIL').Count) FAIL, $(@($Rows | Where-Object Status -eq 'WARN').Count) WARN." $(if (@($Rows | Where-Object Status -eq 'FAIL').Count) { 'ERROR' } elseif ($bad) { 'WARN' } else { 'OK' })
+    foreach ($r in $Rows) { Write-Log ('  {0,-4} {1}  {2}: {3}' -f $r.Status, $r.Server, $r.Check, $r.Detail) $(switch ($r.Status) { 'FAIL' { 'ERROR' } 'WARN' { 'WARN' } 'OK' { 'OK' } default { 'INFO' } }) }
+    $bad
+}
+
+function Invoke-SecurityCheck {
+    Assert-Exchange
+    $servers = @(Get-SelectedServers)
+    if (-not $servers) { throw 'Select at least one server on tab 1.' }
+    Write-Log "Server security check (read-only) on $($servers -join ', ')..."
+    $tls = Get-TlsReport -Servers $servers
+    $b1 = @(Write-CheckRows -Rows $tls -Title 'TLS settings')
+    $eps = @($script:ui.ReportEndpointsBox.Text -split '[,;\s]+' | Where-Object { $_ }) + @($script:ui.ExtraEndpointsBox.Text -split '[,;\s]+' | Where-Object { $_ }) | Select-Object -Unique
+    $ep = Get-EpReport -Servers $servers -Endpoints $eps
+    $b2 = @(Write-CheckRows -Rows $ep -Title 'Extended Protection')
+    $bad = @($b1) + @($b2)
+    $txt = if ($bad) { (($bad | Select-Object -First 15 | ForEach-Object { "$($_.Status) $($_.Server) $($_.Check): $($_.Detail)" }) -join "`n`n") } else { 'TLS settings and Extended Protection look fine on all selected servers.' }
+    Show-InfoBox "$txt`n`nAll results are in the log. Nothing was changed. For a full review, use ""Run Health Checker""." 'Server security check' $(if ($bad) { 'Warning' } else { 'Information' })
+}
+
+function Start-HealthChecker {
+    Assert-Exchange
+    $servers = @(Get-SelectedServers)
+    if (-not $servers) { throw 'Select at least one server on tab 1.' }
+    if (-not $env:ExchangeInstallPath) { throw 'Run this on an Exchange server: Health Checker needs the Exchange Management Shell.' }
+    $dir = Join-Path (Split-Path $script:LogFile) ('HealthChecker_{0:yyyyMMdd_HHmmss}' -f (Get-Date))
+    $msg = "Run Microsoft's Exchange Health Checker for $($servers -join ', ')?`n`nThe tool downloads HealthChecker.ps1 from the CSS-Exchange GitHub releases (runs only with a valid Microsoft signature) and runs it in a new Exchange Management Shell window, then builds its HTML report in:`n  $dir`n`nHealth Checker only reads. It checks builds and updates, TLS, Extended Protection, certificates, .NET, settings and known issues."
+    if (-not (Confirm-Action $msg 'Run Health Checker')) { Write-Log 'Cancelled.' WARN; return }
+    $path = Get-SignedMicrosoftScript -Url $script:HealthCheckerUrl -Path (Join-Path (Split-Path $script:HybridAppScriptPath) 'HealthChecker.ps1')
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $hc = "'" + ($path -replace "'", "''") + "'"
+    Start-ScriptWindow -Title 'Exchange Health Checker' -Ems -WorkDir $dir -Commands @(
+        "& $hc -Server $($servers -join ',') -OutputFilePath '$($dir -replace "'", "''")'",
+        "& $hc -BuildHtmlServersReport -XMLDirectoryPath '$($dir -replace "'", "''")' -HtmlReportFile '$((Join-Path $dir 'HealthChecker.html') -replace "'", "''")'",
+        "Invoke-Item '$((Join-Path $dir 'HealthChecker.html') -replace "'", "''")'")
+    Write-Log "Health Checker runs in a new window; the HTML report opens when it finishes: $(Join-Path $dir 'HealthChecker.html')" OK
+}
+
+# ---------------------------------------------------------------------------------------------
+# Kerberos for load-balanced namespaces: Alternate Service Account (ASA) - tab 6
+# Every server behind the namespace needs the same ASA credential, and the namespace SPNs must be on the ASA.
+# Rolling uses Exchange's own RollAlternateServiceAccountPassword.ps1 (in <ExchangeInstallPath>\Scripts).
+# ---------------------------------------------------------------------------------------------
+function Invoke-SetSpn { param([string]$Spn) @(& setspn.exe -Q $Spn 2>&1 | ForEach-Object { "$_" }) }
+
+function Get-AsaReport {
+    param([string[]]$Servers, [string[]]$Names)
+    $rows = New-Object System.Collections.Generic.List[object]
+    $acct = [ordered]@{}
+    foreach ($s in $Servers) {
+        try { $cas = Get-ClientAccessService -Identity $s -IncludeAlternateServiceAccountCredentialStatus -ErrorAction Stop }
+        catch { $rows.Add([pscustomobject]@{ Server = $s; Status = 'WARN'; Check = 'ASA'; Detail = "Get-ClientAccessService failed: $($_.Exception.Message)" }); continue }
+        $cfg = "$($cas.AlternateServiceAccountConfiguration)"
+        $a = if ($cfg -match '([^\s,]+\\[^\s,]+\$)') { $Matches[1].ToUpperInvariant() } else { '' }
+        $when = if ($cfg -match 'Latest:\s*([^,]+?)(,|$)') { $Matches[1].Trim() } else { '' }
+        $acct[$s] = $a
+        $rows.Add([pscustomobject]@{ Server = $s; Status = 'INFO'; Check = 'ASA credential'; Detail = $(if ($a) { "$a (latest: $(if ($when) { $when } else { '?' }))" } else { 'not set' }) })
+    }
+    $set = @($acct.Keys | Where-Object { $acct[$_] }); $unset = @($acct.Keys | Where-Object { -not $acct[$_] })
+    $accounts = @($set | ForEach-Object { $acct[$_] } | Select-Object -Unique)
+    if (-not $set) {
+        $rows.Add([pscustomobject]@{ Server = '(all)'; Status = 'INFO'; Check = 'Kerberos'; Detail = $(if ($Servers.Count -gt 1) { 'No ASA: clients authenticate to the load-balanced namespace with NTLM. Optional; Kerberos (with an ASA) is recommended for larger organizations. Setup: https://learn.microsoft.com/en-us/exchange/architecture/client-access/kerberos-auth-for-load-balanced-client-access' } else { 'No ASA (not needed for a single server).' }) })
+    }
+    else {
+        if ($unset) { $rows.Add([pscustomobject]@{ Server = ($unset -join ', '); Status = 'FAIL'; Check = 'ASA missing'; Detail = "These servers have no ASA credential while $($set -join ', ') have one. Clients that get a Kerberos ticket for the namespace fail to authenticate on them. ""Roll ASA credential"" copies it to all servers." }) }
+        if ($accounts.Count -gt 1) { $rows.Add([pscustomobject]@{ Server = '(all)'; Status = 'FAIL'; Check = 'ASA account'; Detail = "Different ASA accounts: $($accounts -join ', '). All servers behind one namespace need the same account and password." }) }
+        $asa = $accounts[0]
+        foreach ($n in $Names) {
+            $out = @(Invoke-SetSpn "http/$n")
+            $holder = @($out | Where-Object { $_ -match '^CN=' } | ForEach-Object { ($_ -replace '^CN=([^,]+),.*$', '$1').ToUpperInvariant() })
+            $asaShort = ($asa -replace '^.*\\', '' -replace '\$$', '').ToUpperInvariant()
+            if (-not $holder) { $rows.Add([pscustomobject]@{ Server = '(AD)'; Status = 'FAIL'; Check = "SPN http/$n"; Detail = "not registered. Kerberos to $n fails back to NTLM. Register it on the ASA: setspn -S http/$n $asa" }) }
+            elseif ($holder.Count -gt 1) { $rows.Add([pscustomobject]@{ Server = '(AD)'; Status = 'FAIL'; Check = "SPN http/$n"; Detail = "registered on several accounts ($($holder -join ', ')): duplicate SPNs break Kerberos. Keep it only on $asa." }) }
+            elseif ($holder[0] -ne $asaShort) { $rows.Add([pscustomobject]@{ Server = '(AD)'; Status = 'FAIL'; Check = "SPN http/$n"; Detail = "registered on $($holder[0]), not on the ASA $asa." }) }
+            else { $rows.Add([pscustomobject]@{ Server = '(AD)'; Status = 'OK'; Check = "SPN http/$n"; Detail = "on the ASA $asa" }) }
+        }
+    }
+    [pscustomobject]@{ Rows = $rows.ToArray(); Account = $(if ($accounts.Count -eq 1) { $accounts[0] } else { '' }); Unset = $unset; Set = $set }
+}
+
+function Get-AsaNames {
+    $n = @($script:ui.UrlNameBox.Text.Trim(), $script:ui.UrlAutodiscoverBox.Text.Trim()) | Where-Object { $_ }
+    if (-not $n) { $n = @(Get-NamespaceCertNames | Where-Object { $_ -notmatch '^\*' }) }
+    @($n | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique)
+}
+
+function Invoke-AsaCheck {
+    Assert-Exchange
+    $servers = @(Get-SelectedServers)
+    $names = Get-AsaNames
+    Write-Log "Kerberos / ASA check (read-only) for $($servers -join ', '); namespace SPNs: $($names -join ', ')"
+    $rep = Get-AsaReport -Servers $servers -Names $names
+    $bad = @(Write-CheckRows -Rows $rep.Rows -Title 'Kerberos (ASA)')
+    Show-InfoBox "$(if ($bad) { ($bad | ForEach-Object { "$($_.Status) $($_.Server) $($_.Check): $($_.Detail)" }) -join "`n`n" } else { ($rep.Rows | ForEach-Object { "$($_.Server) $($_.Check): $($_.Detail)" }) -join "`n" })`n`nNothing was changed." 'Kerberos (ASA)' $(if ($bad) { 'Warning' } else { 'Information' })
+}
+
+function Invoke-AsaRoll {
+    Assert-Exchange
+    $servers = @(Get-SelectedServers)
+    $rep = Get-AsaReport -Servers $servers -Names @()
+    if (-not $rep.Account) { throw "There is no single ASA account to roll ($(if ($rep.Set) { 'several accounts are in use' } else { 'no ASA is configured' })). Set up Kerberos first: https://learn.microsoft.com/en-us/exchange/architecture/client-access/kerberos-auth-for-load-balanced-client-access" }
+    if (-not $env:ExchangeInstallPath) { throw 'Run this on an Exchange server: the roll script is in <ExchangeInstallPath>\Scripts.' }
+    $roll = Join-Path $env:ExchangeInstallPath 'Scripts\RollAlternateServiceAccountPassword.ps1'
+    $cmd = "& '$($roll -replace "'", "''")' -ToEntireForest -GenerateNewPasswordFor '$($rep.Account)' -Verbose"
+    $msg = "Generate a new password for the ASA $($rep.Account) and distribute it to all Client Access services in the forest?$(if ($rep.Unset) { "`n`nThis also gives the credential to $($rep.Unset -join ', '), which have none now." })`n`nThe tool runs Exchange's own script in a new Exchange Management Shell window:`n  $cmd`n`nIt asks for confirmation there. Existing Kerberos tickets keep working until they expire. Run ""Check ASA"" afterwards."
+    if (Test-DryRun) { $msg += "`n`n(DRY RUN - nothing will be run)" }
+    if (-not (Confirm-Action $msg 'Roll ASA credential')) { Write-Log 'Cancelled.' WARN; return }
+    if (Test-DryRun) { Write-Log "[DRY RUN] (new Exchange Management Shell window) $cmd" CMD; return }
+    Start-ScriptWindow -Title 'Roll ASA credential' -Ems -WorkDir (Split-Path $roll) -Commands @($cmd)
+    Write-Log 'Confirm the roll in the new window. Afterwards click "Check ASA".' OK
+}
+
+# ---------------------------------------------------------------------------------------------
 # Tool settings (%LOCALAPPDATA%\ExchangeCertTool\settings.json) and self-update from GitHub releases - tab 6
 # The update is downloaded from the latest release, checked against the release's SHA-256 file, parsed, its
 # version string checked and - if this copy is Authenticode-signed - its signature and signer compared.
@@ -4675,6 +5090,40 @@ function Invoke-UnattendedRenewal {
                 </WrapPanel>
               </StackPanel>
             </GroupBox>
+            <GroupBox Header="Exchange URLs (namespace)" Padding="6" Margin="0,0,0,8">
+              <StackPanel>
+                <TextBlock TextWrapping="Wrap" Text="Sets InternalUrl/ExternalUrl of OWA, ECP, EWS, OAB, ActiveSync and MAPI, the Autodiscover SCP and the Outlook Anywhere host names to names on the certificate (selected servers). URLs already on the certificate stay as they are. Internal clients then need split DNS for this name."/>
+                <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                  <TextBlock Text="Namespace:" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                  <TextBox x:Name="UrlNameBox" Width="220" ToolTip="Empty = the first name on the certificate"/>
+                  <TextBlock Text="Autodiscover:" VerticalAlignment="Center" Margin="12,0,6,0"/>
+                  <TextBox x:Name="UrlAutodiscoverBox" Width="220"/>
+                </StackPanel>
+                <CheckBox x:Name="UrlFillEmptyCheck" Content="Also fill empty external URLs (publish these services to the internet)" Margin="0,6,0,0"/>
+                <WrapPanel Margin="0,6,0,0">
+                  <Button x:Name="UrlCheckButton" Content="Check URLs" Margin="0,0,8,0"/>
+                  <Button x:Name="UrlFixButton" Content="Fix URLs..."/>
+                </WrapPanel>
+              </StackPanel>
+            </GroupBox>
+            <GroupBox Header="Server security" Padding="6" Margin="0,0,0,8">
+              <StackPanel>
+                <TextBlock TextWrapping="Wrap" Text="TLS 1.0/1.1/1.2 and the .NET strong-crypto settings on each selected server, compared across servers; Extended Protection, SSL offloading and whether load balancers (extra endpoints above and on tab 4) serve the Exchange certificate."/>
+                <WrapPanel Margin="0,6,0,0">
+                  <Button x:Name="SecurityCheckButton" Content="Check TLS and Extended Protection" Margin="0,0,8,0"/>
+                  <Button x:Name="HealthCheckerButton" Content="Run Health Checker..." ToolTip="Microsoft's HealthChecker.ps1 (signature-checked) in a new Exchange Management Shell window; read-only; opens its HTML report."/>
+                </WrapPanel>
+              </StackPanel>
+            </GroupBox>
+            <GroupBox Header="Kerberos for the load-balanced namespace (ASA)" Padding="6" Margin="0,0,0,8">
+              <StackPanel>
+                <TextBlock TextWrapping="Wrap" Text="Checks that all selected servers have the same Alternate Service Account credential and that the namespace SPNs (http/&lt;namespace&gt;) are registered on it. Rolling uses Exchange's own RollAlternateServiceAccountPassword.ps1."/>
+                <WrapPanel Margin="0,6,0,0">
+                  <Button x:Name="AsaCheckButton" Content="Check ASA" Margin="0,0,8,0"/>
+                  <Button x:Name="AsaRollButton" Content="Roll ASA credential..."/>
+                </WrapPanel>
+              </StackPanel>
+            </GroupBox>
             <!--TOOLS-MORE-->
             <GroupBox Header="Tool updates" Padding="6" Margin="0,0,0,8">
               <StackPanel>
@@ -4710,7 +5159,7 @@ function New-MainWindow {
 }
 
 $script:ActionButtons = 'ReloadServersButton', 'RefreshButton', 'BrowseButton', 'ValidateButton', 'LoadAcmeButton', 'UseInstalledButton', 'RefreshInstalledButton', 'ImportButton', 'EnableButton', 'ConnectorPreviewButton', 'ConnectorUpdateButton', 'VerifyButton', 'LoadOldButton', 'RemoveButton',
-'AuthRenewButton', 'CsrCreateButton', 'CsrCompleteButton', 'RollbackButton', 'EdgePackageButton', 'HaproxyPackageButton', 'AuthUploadButton', 'HybridAppCheckButton', 'HybridAppSetupButton', 'ReportRunButton', 'ReportTaskButton', 'UpdateCheckButton', 'ExoCheckButton', 'ExoUpdateButton', 'LeTaskCreateButton', 'LeTaskTestButton', 'RestartButton',
+'AuthRenewButton', 'CsrCreateButton', 'CsrCompleteButton', 'RollbackButton', 'EdgePackageButton', 'HaproxyPackageButton', 'AuthUploadButton', 'HybridAppCheckButton', 'HybridAppSetupButton', 'ReportRunButton', 'ReportTaskButton', 'UpdateCheckButton', 'UrlCheckButton', 'UrlFixButton', 'SecurityCheckButton', 'HealthCheckerButton', 'AsaCheckButton', 'AsaRollButton', 'ExoCheckButton', 'ExoUpdateButton', 'LeTaskCreateButton', 'LeTaskTestButton', 'RestartButton',
 'LeInstallModuleButton', 'LeRecheckModuleButton', 'LeZeroSslEabButton', 'LeCfTestButton', 'LeFillCertButton', 'LeFillNamesButton', 'LePluginParamsButton', 'LeTestHttpButton', 'LeRequestButton', 'LeCheckDnsButton', 'LeContinueButton', 'LeCleanupButton'
 
 function Invoke-UiAction {
@@ -4772,6 +5221,12 @@ function Register-UiEvents {
     $ui.ReportRunButton.Add_Click({ Invoke-UiAction 'Certificate report' { Invoke-ExpiryReportUi } })
     $ui.ReportTaskButton.Add_Click({ Invoke-UiAction 'Certificate report task' { New-ReportTask } })
     $ui.UpdateCheckButton.Add_Click({ Invoke-UiAction 'Check for updates' { Invoke-UpdateCheck } })
+    $ui.UrlCheckButton.Add_Click({ Invoke-UiAction 'Check URLs' { Invoke-UrlCheck } })
+    $ui.UrlFixButton.Add_Click({ Invoke-UiAction 'Fix URLs' { Invoke-UrlFix } })
+    $ui.SecurityCheckButton.Add_Click({ Invoke-UiAction 'Server security check' { Invoke-SecurityCheck } })
+    $ui.HealthCheckerButton.Add_Click({ Invoke-UiAction 'Health Checker' { Start-HealthChecker } })
+    $ui.AsaCheckButton.Add_Click({ Invoke-UiAction 'Check ASA' { Invoke-AsaCheck } })
+    $ui.AsaRollButton.Add_Click({ Invoke-UiAction 'Roll ASA credential' { Invoke-AsaRoll } })
     $ts = Get-ToolSettings
     $ui.ToolVersionText.Text = "This is ExchangeCertTool $($script:ToolVersion) ($($script:ToolPath)). Updates come from the GitHub releases of $($script:UpdateRepo)."
     $ui.UpdateAtStartCheck.IsChecked = [bool]$ts.CheckUpdates

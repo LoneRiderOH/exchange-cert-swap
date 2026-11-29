@@ -1021,6 +1021,112 @@ $script:ToolPath = $realToolPath
 Remove-Item function:Invoke-WebRequest, function:Show-UpdatePrompt, function:Get-LatestRelease, function:Show-InfoBox
 
 # ---------------------------------------------------------------------------------------------
+# Exchange URLs (namespace)
+# ---------------------------------------------------------------------------------------------
+Reset-MockOrg; Reset-Validation; Update-ServerList; Update-Inventory
+$global:Vd = @{}
+foreach ($s in 'EX01', 'EX02') { foreach ($v in 'Owa', 'Ecp', 'WebServices', 'Oab', 'ActiveSync', 'Mapi') {
+    $path = @{ Owa = '/owa'; Ecp = '/ecp'; WebServices = '/EWS/Exchange.asmx'; Oab = '/OAB'; ActiveSync = '/Microsoft-Server-ActiveSync'; Mapi = '/mapi' }[$v]
+    $Vd["$s|$v"] = [pscustomobject]@{ Identity = "$s\$v (Default Web Site)"; InternalUrl = "https://$($s.ToLower()).contoso.local$path"; ExternalUrl = $(if ($v -eq 'Mapi') { $null } else { "https://mail.contoso.com$path" }) } } }
+foreach ($v in 'Owa', 'Ecp', 'WebServices', 'Oab', 'ActiveSync', 'Mapi') {
+    Set-Item -Path "function:global:Get-${v}VirtualDirectory" -Value ([scriptblock]::Create("[CmdletBinding()] param(`$Server, [switch]`$ADPropertiesOnly) `$global:Vd[""`$Server|$v""]"))
+    Set-Item -Path "function:global:Set-${v}VirtualDirectory" -Value ([scriptblock]::Create("[CmdletBinding()] param(`$Identity, `$InternalUrl, `$ExternalUrl) `$Calls.Add(""Set-${v}VirtualDirectory `$Identity int=`$InternalUrl ext=`$ExternalUrl"")"))
+}
+$global:Oa = @{ EX01 = [pscustomobject]@{ Identity = 'EX01\Rpc (Default Web Site)'; InternalHostname = 'ex01.contoso.local'; ExternalHostname = 'mail.contoso.com'; InternalClientsRequireSsl = $false; ExternalClientsRequireSsl = $true; ExternalClientAuthenticationMethod = 'Ntlm'; SSLOffloading = $false }
+                EX02 = [pscustomobject]@{ Identity = 'EX02\Rpc (Default Web Site)'; InternalHostname = 'mail.contoso.com'; ExternalHostname = $null; InternalClientsRequireSsl = $true; ExternalClientsRequireSsl = $true; ExternalClientAuthenticationMethod = $null; SSLOffloading = $false } }
+function global:Get-OutlookAnywhere { [CmdletBinding()] param($Server, [switch]$ADPropertiesOnly) $global:Oa["$Server"] }
+function global:Set-OutlookAnywhere { [CmdletBinding()] param($Identity, $InternalHostname, $ExternalHostname, $InternalClientsRequireSsl, $ExternalClientsRequireSsl, $ExternalClientAuthenticationMethod) $Calls.Add("Set-OutlookAnywhere $Identity int=$InternalHostname ext=$ExternalHostname intSsl=$InternalClientsRequireSsl extSsl=$ExternalClientsRequireSsl auth=$ExternalClientAuthenticationMethod") }
+function global:Set-ClientAccessService { [CmdletBinding()] param($Identity, $AutoDiscoverServiceInternalUri) $Calls.Add("Set-ClientAccessService $Identity $AutoDiscoverServiceInternalUri") }
+function Resolve-DnsName { param($Name, $Type, $ErrorAction) [pscustomobject]@{ IPAddress = '10.0.0.10' } }
+$global:Shown = $null
+function Show-InfoBox { param($Message, $Title, $Icon) $global:Shown = @{ Message = $Message; Icon = $Icon; Title = $Title } }
+$script:ui.UrlNameBox.Text = ''; $script:ui.UrlAutodiscoverBox.Text = ''; $script:ui.UrlFillEmptyCheck.IsChecked = $false
+$plan = Get-UrlPlan -Name 'mail.contoso.com' -AutodiscoverName 'autodiscover.contoso.com' -CertNames @('mail.contoso.com', 'autodiscover.contoso.com') -Servers @('EX01', 'EX02')
+$pr = { param($s, $o, $k) @($plan | Where-Object { $_.Server -eq $s -and $_.Object -eq $o -and $_.Setting -eq $k })[0] }
+Assert-That 'URLs: internal .local URL -> change (path kept), URL on the certificate -> ok, empty ExternalUrl -> leave' ((& $pr 'EX01' 'EWS' 'InternalUrl').Action -eq 'change' -and (& $pr 'EX01' 'EWS' 'InternalUrl').Target -eq 'https://mail.contoso.com/EWS/Exchange.asmx' -and (& $pr 'EX01' 'EWS' 'ExternalUrl').Action -eq 'ok' -and (& $pr 'EX02' 'MAPI' 'ExternalUrl').Action -eq 'leave')
+Assert-That 'URLs: Autodiscover SCP on the certificate -> ok; Outlook Anywhere internal host .local -> change, empty external -> leave' ((& $pr 'EX01' 'Autodiscover' 'SCP (AutoDiscoverServiceInternalUri)').Action -eq 'ok' -and (& $pr 'EX01' 'Outlook Anywhere' 'OA InternalHostname').Action -eq 'change' -and (& $pr 'EX02' 'Outlook Anywhere' 'OA ExternalHostname').Action -eq 'leave')
+$Calls.Clear()
+Invoke-UrlCheck
+Assert-That 'Check URLs: names prefilled from the IIS certificate, 13 settings to fix, nothing changed' ($script:ui.UrlNameBox.Text -eq 'mail.contoso.com' -and $script:ui.UrlAutodiscoverBox.Text -eq 'autodiscover.contoso.com' -and $global:Shown.Message -match '^13 of ' -and $Calls.Count -eq 0)
+$script:ui.DryRunCheck.IsChecked = $true; $mark = (& $logText).Length
+Invoke-UrlFix
+Assert-That 'Fix URLs (dry run): commands logged, nothing changed, no rollback file' ($Calls.Count -eq 0 -and (& $logText).Substring($mark) -match "\[DRY RUN\] Set-OwaVirtualDirectory -Identity 'EX01\\Owa \(Default Web Site\)' -InternalUrl 'https://mail\.contoso\.com/owa'" -and -not (Get-ChildItem -LiteralPath $tmp -Filter 'Rollback-URLs_*'))
+$script:ui.DryRunCheck.IsChecked = $false
+Invoke-UrlFix
+$rbf = Get-ChildItem -LiteralPath $tmp -Filter 'Rollback-URLs_*.ps1' | Select-Object -First 1
+$rbt = if ($rbf) { Get-Content -LiteralPath $rbf.FullName -Raw } else { '' }
+Assert-That 'Fix URLs: 13 changes, Outlook Anywhere keeps InternalClientsRequireSsl False, PowerShell vdir never touched' ($Calls.Count -eq 13 -and @($Calls -like 'Set-OutlookAnywhere EX01*int=mail.contoso.com*intSsl=False*').Count -eq 1 -and @($Calls -like '*PowerShell*').Count -eq 0 -and @($Calls -like 'Set-MapiVirtualDirectory*ext=https*').Count -eq 0)
+Assert-That 'Fix URLs: rollback script with the old values' ($rbt -match "Set-OwaVirtualDirectory -Identity 'EX01\\Owa \(Default Web Site\)' -InternalUrl 'https://ex01\.contoso\.local/owa'" -and $rbt -match "Set-OutlookAnywhere -Identity 'EX01\\Rpc \(Default Web Site\)' -InternalHostname 'ex01\.contoso\.local' -InternalClientsRequireSsl \`$false")
+$Calls.Clear(); $script:ui.UrlFillEmptyCheck.IsChecked = $true
+Invoke-UrlFix
+Assert-That 'Fix URLs with "fill empty external": MAPI ExternalUrl and OA external host set too' (@($Calls -like 'Set-MapiVirtualDirectory EX02*ext=https://mail.contoso.com/mapi').Count -eq 1 -and @($Calls -like 'Set-OutlookAnywhere EX02*ext=mail.contoso.com*auth=Negotiate').Count -eq 1)
+$script:ui.UrlFillEmptyCheck.IsChecked = $false; $script:ui.UrlNameBox.Text = 'owa.fabrikam.com'; $Calls.Clear()
+$e = $null; try { Invoke-UrlFix } catch { $e = $_.Exception.Message }
+Assert-That 'Fix URLs: a name that is not on the certificate is refused' ($e -match "'owa\.fabrikam\.com' is not on the certificate" -and $Calls.Count -eq 0)
+$script:ui.UrlNameBox.Text = ''; $script:ui.UrlAutodiscoverBox.Text = ''; $script:ui.DryRunCheck.IsChecked = $true
+
+# ---------------------------------------------------------------------------------------------
+# Server security: TLS settings, Extended Protection; Kerberos ASA; Health Checker
+# ---------------------------------------------------------------------------------------------
+$goodTls = [ordered]@{}
+foreach ($pr2 in 'TLS 1.0', 'TLS 1.1', 'TLS 1.2', 'TLS 1.3') { foreach ($sd in 'Server', 'Client') { $goodTls["$pr2 $sd Enabled"] = $(if ($pr2 -eq 'TLS 1.2') { 1 } elseif ($pr2 -eq 'TLS 1.3') { $null } else { 0 }); $goodTls["$pr2 $sd DisabledByDefault"] = $(if ($pr2 -in 'TLS 1.0', 'TLS 1.1') { 1 } else { $null }) } }
+foreach ($k in 'v4.0.30319', 'WOW6432Node\v4.0.30319', 'v2.0.50727', 'WOW6432Node\v2.0.50727') { foreach ($v in 'SystemDefaultTlsVersions', 'SchUseStrongCrypto') { $goodTls[".NET $k $v"] = 1 } }
+$global:Tls = @{ EX01 = [pscustomobject]$goodTls; EX02 = [pscustomobject]$goodTls }
+function Get-ServerTlsSettings { param($Server) $global:Tls[$Server] }
+$rows = Get-TlsReport -Servers @('EX01', 'EX02')
+Assert-That 'TLS: correctly configured servers -> no FAIL/WARN' (@($rows | Where-Object { $_.Status -in 'FAIL', 'WARN' }).Count -eq 0 -and @($rows | Where-Object { $_.Check -eq 'TLS 1.0 Server' -and $_.Status -eq 'OK' }).Count -eq 2)
+$bad = [ordered]@{}; foreach ($kv in $goodTls.GetEnumerator()) { $bad[$kv.Key] = $kv.Value }
+$bad['.NET WOW6432Node\v4.0.30319 SchUseStrongCrypto'] = $null; $bad['TLS 1.2 Client Enabled'] = 0
+$global:Tls.EX02 = [pscustomobject]$bad
+$rows = Get-TlsReport -Servers @('EX01', 'EX02')
+Assert-That 'TLS: TLS 1.2 client disabled and missing 32-bit SchUseStrongCrypto -> FAIL; difference between servers -> WARN' (@($rows | Where-Object { $_.Server -eq 'EX02' -and $_.Check -eq 'TLS 1.2 Client' -and $_.Status -eq 'FAIL' }).Count -eq 1 -and @($rows | Where-Object { $_.Server -eq 'EX02' -and $_.Check -eq '.NET WOW6432Node\v4.0.30319 SchUseStrongCrypto' -and $_.Status -eq 'FAIL' }).Count -eq 1 -and @($rows | Where-Object { $_.Server -eq '(all)' -and $_.Check -eq 'TLS 1.2 Client Enabled' -and $_.Detail -match 'EX01=1, EX02=0' }).Count -eq 1)
+
+$global:Ep = @{ EX01 = @([pscustomobject]@{ Path = 'Default Web Site/EWS'; TokenChecking = 'Allow' }, [pscustomobject]@{ Path = 'Exchange Back End/EWS'; TokenChecking = 'Require' })
+                EX02 = @([pscustomobject]@{ Path = 'Default Web Site/EWS'; TokenChecking = 'Allow' }) }
+function Get-ServerEpSettings { param($Server) $global:Ep[$Server] }
+$global:Oa.EX01.SSLOffloading = $true
+$rows = Get-EpReport -Servers @('EX01', 'EX02') -Endpoints @('lb.contoso.com', 'ex01.contoso.local:443', 'edge.contoso.com:25')
+Assert-That 'Extended Protection: SSL offloading with EP -> FAIL; load balancer with another certificate -> FAIL; Exchange endpoint -> OK; port 25 skipped' (@($rows | Where-Object { $_.Check -eq 'SSL offloading' -and $_.Server -eq 'EX01' -and $_.Status -eq 'FAIL' }).Count -eq 1 -and @($rows | Where-Object { $_.Server -eq 'lb.contoso.com:443' -and $_.Status -eq 'FAIL' }).Count -eq 1 -and @($rows | Where-Object { $_.Server -eq 'ex01.contoso.local:443' -and $_.Status -eq 'OK' }).Count -eq 1 -and -not @($rows | Where-Object { $_.Server -like 'edge*' }))
+$global:Oa.EX01.SSLOffloading = $false; $global:Ep.EX02 = @([pscustomobject]@{ Path = 'Default Web Site/EWS'; TokenChecking = 'None' })
+$rows = Get-EpReport -Servers @('EX01', 'EX02') -Endpoints @()
+Assert-That 'Extended Protection: on for EX01, off for EX02 -> WARN' (@($rows | Where-Object { $_.Server -eq '(all)' -and $_.Status -eq 'WARN' -and $_.Detail -match 'ON on EX01, OFF on EX02' }).Count -eq 1)
+$global:Shown = $null; $script:ui.ExtraEndpointsBox.Text = ''; $script:ui.ReportEndpointsBox.Text = ''
+Invoke-SecurityCheck
+Assert-That 'Server security check: summary shown with the problems' ($global:Shown.Title -eq 'Server security check' -and $global:Shown.Icon -eq 'Warning' -and $global:Shown.Message -match 'TLS 1\.2 Client')
+
+$global:Asa = @{ EX01 = 'Latest: 11/1/2026 10:00:00 AM, CONTOSO\EXASA$'; EX02 = '' }
+function global:Get-ClientAccessService { [CmdletBinding()] param($Identity, [switch]$IncludeAlternateServiceAccountCredentialStatus) [pscustomobject]@{ AutoDiscoverServiceInternalUri = 'https://autodiscover.contoso.com/Autodiscover/Autodiscover.xml'; AlternateServiceAccountConfiguration = $global:Asa["$Identity"] } }
+$global:Spn = @{ 'http/mail.contoso.com' = @('Checking domain DC=contoso,DC=com', 'CN=EXASA,CN=Computers,DC=contoso,DC=com', '        http/mail.contoso.com', 'Existing SPN found!'); 'http/autodiscover.contoso.com' = @('Checking domain DC=contoso,DC=com', 'No such SPN found.') }
+function Invoke-SetSpn { param($Spn) $global:Spn[$Spn] }
+$rep = Get-AsaReport -Servers @('EX01', 'EX02') -Names @('mail.contoso.com', 'autodiscover.contoso.com')
+Assert-That 'ASA: credential missing on EX02 -> FAIL; SPN on the ASA -> OK; SPN not registered -> FAIL with the setspn command' (@($rep.Rows | Where-Object { $_.Check -eq 'ASA missing' -and $_.Server -eq 'EX02' -and $_.Status -eq 'FAIL' }).Count -eq 1 -and @($rep.Rows | Where-Object { $_.Check -eq 'SPN http/mail.contoso.com' -and $_.Status -eq 'OK' }).Count -eq 1 -and @($rep.Rows | Where-Object { $_.Check -eq 'SPN http/autodiscover.contoso.com' -and $_.Detail -match 'setspn -S http/autodiscover\.contoso\.com CONTOSO\\EXASA\$' }).Count -eq 1 -and $rep.Account -eq 'CONTOSO\EXASA$')
+$savedExPath = $env:ExchangeInstallPath; $env:ExchangeInstallPath = 'C:\Program Files\Microsoft\Exchange Server\V15\'
+$global:Started = New-Object System.Collections.Generic.List[object]
+function Start-Process { param($FilePath, $ArgumentList) $Started.Add(@{ File = $FilePath; Args = $ArgumentList }) }
+$startedCmd = { if ($Started.Count) { [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(@($Started[-1].Args)[-1])) } else { '' } }
+$script:ui.DryRunCheck.IsChecked = $true; $mark = (& $logText).Length
+Invoke-AsaRoll
+Assert-That 'Roll ASA (dry run): command logged, nothing started' ($Started.Count -eq 0 -and (& $logText).Substring($mark) -match "\[DRY RUN\] .*RollAlternateServiceAccountPassword\.ps1' -ToEntireForest -GenerateNewPasswordFor 'CONTOSO\\EXASA\$'")
+$script:ui.DryRunCheck.IsChecked = $false
+Invoke-AsaRoll
+$cmd = & $startedCmd
+Assert-That 'Roll ASA: Exchange''s script in a new EMS window, for the whole forest' ($Started.Count -eq 1 -and $cmd -match 'Connect-ExchangeServer -auto' -and $cmd -match 'Scripts\\RollAlternateServiceAccountPassword\.ps1'' -ToEntireForest -GenerateNewPasswordFor ''CONTOSO\\EXASA\$''')
+$global:Asa = @{ EX01 = ''; EX02 = '' }; $Started.Clear()
+$e = $null; try { Invoke-AsaRoll } catch { $e = $_.Exception.Message }
+Assert-That 'Roll ASA without an ASA: refused' ($e -match 'no ASA is configured' -and $Started.Count -eq 0)
+$origSigned = ${function:Get-SignedMicrosoftScript}
+function Get-SignedMicrosoftScript { param($Url, $Path) $Path }
+Start-HealthChecker
+$cmd = & $startedCmd
+Assert-That 'Health Checker: signed script in a new EMS window for the selected servers, HTML report built and opened' ($Started.Count -eq 1 -and $cmd -match "HealthChecker\.ps1' -Server EX01,EX02 -OutputFilePath" -and $cmd -match '-BuildHtmlServersReport' -and $cmd -match 'Invoke-Item .*HealthChecker\.html')
+Set-Item function:Get-SignedMicrosoftScript $origSigned
+$env:ExchangeInstallPath = $savedExPath
+function global:Get-ClientAccessService { [CmdletBinding()] param($Identity) [pscustomobject]@{ AutoDiscoverServiceInternalUri = 'https://autodiscover.contoso.com/Autodiscover/Autodiscover.xml' } }
+foreach ($v in 'Owa', 'Ecp', 'WebServices', 'Oab', 'ActiveSync', 'Mapi') { Set-Item -Path "function:global:Get-${v}VirtualDirectory" -Value { [CmdletBinding()] param($Server, [switch]$ADPropertiesOnly) [pscustomobject]@{ InternalUrl = 'https://mail.contoso.com/x'; ExternalUrl = 'https://mail.contoso.com/x' } } }
+Remove-Item function:Start-Process, function:Show-InfoBox, function:Resolve-DnsName, function:Get-ServerTlsSettings, function:Get-ServerEpSettings, function:Invoke-SetSpn
+$script:ui.DryRunCheck.IsChecked = $true; Reset-MockOrg
+
+# ---------------------------------------------------------------------------------------------
 Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 if ($script:Failures) { Write-Host "`n$($script:Failures) check(s) FAILED" -ForegroundColor Red; exit 1 }
 Write-Host "`nAll checks passed." -ForegroundColor Green
