@@ -34,10 +34,12 @@
                                 Extended Protection checks, Health Checker, Kerberos ASA, DANE (TLSA via
                                 Cloudflare), MTA-STS/TLS-RPT, hybrid Graph API readiness, free/busy test,
                                 and self-update from GitHub releases.
-      7. Cloud mailboxes      - finds Exchange Online mailboxes created in the cloud instead of through
-                                hybrid and, one user at a time, creates the on-premises remote mailbox
-                                with the cloud ExchangeGuid so Entra Connect matches it (soft or hard
-                                match), runs a delta sync and verifies the link.
+      7. Cloud mailboxes      - finds Exchange Online mailboxes without an on-premises remote mailbox and,
+                                one user at a time, gives them one with the cloud ExchangeGuid: a new AD
+                                user (New-RemoteMailbox), an existing AD user that isn't synchronized
+                                (Enable-RemoteMailbox, soft or hard match) or a synchronized user that
+                                was never mail-enabled. Entra Connect Sync or Entra Cloud Sync; syncs
+                                (delta cycle / provision on demand) and verifies the link.
 
     "Dry run" is ON by default: every command is written to the log and nothing is changed.
     Every action is logged to .\logs\CertSwap_<timestamp>.log (CertRenew_<timestamp>.log for -Renew).
@@ -141,7 +143,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not $LogDirectory) { $LogDirectory = Join-Path $PSScriptRoot 'logs' }
 $script:ToolPath = $PSCommandPath   # the scheduled renewal task runs this file
-$script:ToolVersion = '1.1.1'       # must match the GitHub release tag (vX.Y.Z); the updater checks it
+$script:ToolVersion = '1.2.0'       # must match the GitHub release tag (vX.Y.Z); the updater checks it
 $script:UpdateRepo = 'LoneRiderOH/exchange-cert-swap'
 
 if ($PSVersionTable.PSEdition -eq 'Core') {
@@ -4705,23 +4707,30 @@ function Invoke-FreeBusyTest {
 }
 
 # ---------------------------------------------------------------------------------------------
-# Tab 7: cloud mailboxes without an on-premises object (created in Exchange Online, not through hybrid)
-# Microsoft's fix (KB 3197393, RESOLVER.ADR.RecipientNotFound): create the on-premises object with
-# New-RemoteMailbox (same name, alias and UPN), set its ExchangeGuid to the cloud mailbox's, let Entra Connect
-# sync it so the new AD user is matched to the existing cloud user. Soft match = primary SMTP address;
-# hard match = the cloud user's onPremisesImmutableId set to the new user's anchor before the first sync.
+# Tab 7: Exchange Online mailboxes without an on-premises remote mailbox (created in the cloud, not through hybrid)
+# Microsoft's fix (KB 3197393, RESOLVER.ADR.RecipientNotFound): give the mailbox an on-premises object whose
+# ExchangeGuid is the cloud mailbox's, and let directory sync link the AD user to the existing cloud user.
+#   New AD user       : New-RemoteMailbox (same name, alias and UPN), then soft or hard match at the first sync.
+#   Existing AD user  : Enable-RemoteMailbox on the user that is not synchronized yet, then soft or hard match.
+#   Already synced    : the AD user is synchronized but was never mail-enabled - Enable-RemoteMailbox, no matching.
+# Soft match = primary SMTP address; hard match = the cloud user's onPremisesImmutableId set to the AD user's
+# source anchor (mS-DS-ConsistencyGuid, else objectGUID) before the first sync. Works with Entra Connect Sync
+# (sync server read over remoting, Start-ADSyncSyncCycle) and Entra Cloud Sync (configuration read with Microsoft
+# Graph, provisionOnDemand - which ignores the scoping filters, so the scope is checked first).
 # One user at a time, read-only checks first; every change asks, follows Dry run and logs its rollback.
 # ---------------------------------------------------------------------------------------------
 $script:CloudRows = @()
 $script:CloudLinked = @{}
 $script:GraphReadScopes = @('User.Read.All', 'RoleManagement.Read.Directory', 'OnPremDirectorySynchronization.Read.All')
+$script:CloudSyncTemplateId = '1a4721b3-e57f-4451-ae87-ef078703ec94'   # AD2AAD application template (Entra Cloud Sync)
+$script:CloudKindLabel = @{ New = 'New AD user'; Existing = 'Existing AD user'; Synced = 'Synced, no on-prem object' }
 
 function Import-GraphModule {
     if (Get-Command Invoke-MgGraphRequest -ErrorAction SilentlyContinue) { return }
     $psd = Find-ModuleManifest 'Microsoft.Graph.Authentication'
     if (-not $psd) {
         $manual = 'In Windows PowerShell run:  Install-Module Microsoft.Graph.Authentication -Scope CurrentUser'
-        $msg = "Checking Entra ID (admin roles, matching blocks) and hard match need Microsoft's Microsoft.Graph.Authentication module, which is not installed for $env:USERNAME on $env:COMPUTERNAME.`n`n" +
+        $msg = "Checking Entra ID (admin roles, matching blocks, Cloud Sync) and hard match need Microsoft's Microsoft.Graph.Authentication module, which is not installed for $env:USERNAME on $env:COMPUTERNAME.`n`n" +
         "Install it now from the PowerShell Gallery?`n  Install-Module Microsoft.Graph.Authentication -Scope CurrentUser`n`n" +
         'This only installs a module on this computer and changes nothing in Exchange or Entra ID, so it also runs with Dry run on.'
         if (-not (Confirm-Action $msg 'Install Microsoft.Graph.Authentication')) { throw "The Microsoft.Graph.Authentication module is not installed. $manual" }
@@ -4753,9 +4762,23 @@ function Test-GraphConnected { [bool]((Get-Command Get-MgContext -ErrorAction Si
 function Invoke-Graph {
     param([string]$Uri, [string]$Method = 'GET', $Body)
     $p = @{ Method = $Method; Uri = $Uri; OutputType = 'PSObject'; ErrorAction = 'Stop' }
-    if ($null -ne $Body) { $p.Body = ($Body | ConvertTo-Json -Depth 5 -Compress); $p.ContentType = 'application/json' }
+    if ($null -ne $Body) { $p.Body = ($Body | ConvertTo-Json -Depth 8 -Compress); $p.ContentType = 'application/json' }
     Invoke-MgGraphRequest @p
 }
+
+# 0 = Entra Connect Sync, 1 = Entra Cloud Sync.
+function Get-CloudEngine { if ($script:ui.CloudEngineCombo -and [int]$script:ui.CloudEngineCombo.SelectedIndex -eq 1) { 'Cloud' } else { 'Connect' } }
+function Get-CloudEngineName { param([string]$Engine) if ($Engine -eq 'Cloud') { 'Cloud Sync' } else { 'Entra Connect' } }
+
+# Read scopes for tab 7; Cloud Sync also needs its service principals, jobs and schema.
+function Get-CloudGraphScopes {
+    $s = @($script:GraphReadScopes)
+    if ((Get-CloudEngine) -eq 'Cloud') { $s += 'Application.Read.All', 'Synchronization.Read.All' }
+    $s
+}
+
+# OPATH filter value: a quote inside it is doubled.
+function ConvertTo-OPathValue { param([string]$Value) $Value -replace "'", "''" }
 
 # Entra ID facts for one cloud user: id, immutableId, sync state, directory roles (assigned and eligible).
 function Get-EntraUserFacts {
@@ -4773,6 +4796,12 @@ function Get-EntraUserFacts {
     [pscustomobject]@{ Id = "$($u.id)"; ImmutableId = "$($u.onPremisesImmutableId)"; SyncEnabled = [bool]$u.onPremisesSyncEnabled; Roles = $roles.ToArray(); RolesKnown = $rolesKnown }
 }
 
+# Entra ID users that already carry this source anchor (Base64 has + and /, so it is URL-encoded).
+function Find-EntraUsersByAnchor {
+    param([string]$Anchor)
+    @((Invoke-Graph "https://graph.microsoft.com/v1.0/users?`$filter=onPremisesImmutableId eq '$([uri]::EscapeDataString($Anchor))'&`$select=id,userPrincipalName").value)
+}
+
 function Get-EntraSyncFeatures {
     $r = Invoke-Graph 'https://graph.microsoft.com/v1.0/directory/onPremisesSynchronization'
     $f = @($r.value)[0].features
@@ -4787,7 +4816,45 @@ function Get-OnPremUpnSuffixes {
     @($s | Select-Object -Unique)
 }
 
-# Entra Connect Sync server: scheduler, staging mode, source anchor attribute and the AD containers in scope.
+# --- Active Directory through ADSI (no RSAT module needed) ---
+function ConvertTo-AdsiPath { param([string]$Dn) 'LDAP://' + ($Dn -replace '/', '\/') }
+function Get-ParentDn { param([string]$Dn) @($Dn -split '(?<!\\),', 2)[1] }
+
+# DN, objectGUID, mS-DS-ConsistencyGuid and direct group memberships of one AD object.
+function Get-AdUserFacts {
+    param([string]$Guid)
+    $e = [adsi]"LDAP://<GUID=$Guid>"
+    try { $dn = "$($e.Properties['distinguishedName'].Value)" } catch { throw "AD object $Guid not readable: $($_.Exception.Message)" }
+    if (-not $dn) { throw "AD object $Guid not found." }
+    $cg = ''
+    $raw = $e.Properties['mS-DS-ConsistencyGuid'].Value
+    if ($raw -is [byte[]] -and $raw.Length -eq 16) { $cg = (New-Object System.Guid (, $raw)).ToString() }
+    [pscustomobject]@{ Dn = $dn; ObjectGuid = $Guid; ConsistencyGuid = $cg; MemberOf = @($e.Properties['memberOf'] | ForEach-Object { "$_" }) }
+}
+
+function Move-AdObjectToOu {
+    param([string]$Dn, [string]$OuDn)
+    $o = [adsi](ConvertTo-AdsiPath $Dn)
+    $o.psbase.MoveTo([adsi](ConvertTo-AdsiPath $OuDn))
+}
+
+function Add-AdGroupMemberDn {
+    param([string]$GroupDn, [string]$MemberDn)
+    $g = [adsi](ConvertTo-AdsiPath $GroupDn)
+    $g.Add((ConvertTo-AdsiPath $MemberDn))
+}
+
+# The source anchor sync will use: mS-DS-ConsistencyGuid when set, else objectGUID (Entra Connect configured with
+# objectGUID as anchor always uses objectGUID). Base64 of the GUID bytes = the cloud user's onPremisesImmutableId.
+function ConvertTo-SourceAnchor { param([guid]$Guid) [Convert]::ToBase64String($Guid.ToByteArray()) }
+function Get-SourceAnchorFor {
+    param($AdFacts, [hashtable]$Ctx)
+    $objectGuidOnly = $Ctx.Engine -ne 'Cloud' -and $Ctx.Sync -and $Ctx.Sync.Anchor -eq 'objectGUID'
+    if (-not $objectGuidOnly -and $AdFacts.ConsistencyGuid) { ConvertTo-SourceAnchor ([guid]$AdFacts.ConsistencyGuid) } else { ConvertTo-SourceAnchor ([guid]$AdFacts.ObjectGuid) }
+}
+
+# --- Entra Connect Sync ---
+# Sync server: scheduler, staging mode, source anchor attribute and the AD containers in scope.
 function Get-SyncServerInfo {
     param([string]$Server)
     Invoke-Command -ComputerName $Server -ErrorAction Stop -ScriptBlock {
@@ -4817,6 +4884,97 @@ function Test-OuInSyncScope {
     $null
 }
 
+# --- Entra Cloud Sync (Microsoft Graph synchronization API) ---
+# Every AD-to-Entra provisioning job: state, quarantine, the rule used for provisionOnDemand and the scope
+# (containerFilter / groupFilter are only in the beta schema). Read-only.
+function Get-CloudSyncInfo {
+    $sps = @((Invoke-Graph "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=applicationTemplateId eq '$($script:CloudSyncTemplateId)'&`$select=id,displayName").value)
+    if (-not $sps.Count) { throw 'No Entra Cloud Sync configuration found in the tenant (no service principal from the AD2AAD template).' }
+    @(foreach ($sp in $sps) {
+        $jobs = @((Invoke-Graph "https://graph.microsoft.com/v1.0/servicePrincipals/$($sp.id)/synchronization/jobs").value | Where-Object { "$($_.templateId)" -eq 'AD2AADProvisioning' -or "$($_.id)" -like 'AD2AADProvisioning.*' })
+        foreach ($j in $jobs) {
+            $schema = Invoke-Graph "https://graph.microsoft.com/beta/servicePrincipals/$($sp.id)/synchronization/jobs/$($j.id)/schema"
+            $rule = @(@($schema.synchronizationRules) | Where-Object { @($_.objectMappings | Where-Object { "$($_.sourceObjectName)" -eq 'user' }).Count })[0]
+            [pscustomobject]@{ SpId = "$($sp.id)"; Name = "$($sp.displayName)"; JobId = "$($j.id)"; State = "$($j.schedule.state)"; Status = "$($j.status.code)"
+                Quarantined = [bool]$j.status.quarantine; RuleId = "$($rule.id)"
+                Containers = @($rule.containerFilter.includedContainers | Where-Object { $_ } | ForEach-Object { "$_" })
+                Groups = @($rule.groupFilter.includedGroups | Where-Object { $_ } | ForEach-Object { "$_" }) }
+        }
+    })
+}
+
+# The Cloud Sync configuration for an AD object: the one named after its domain, or the only one.
+function Select-CloudSyncConfig {
+    param([string]$Dn, [object[]]$Configs)
+    $domain = (@([regex]::Matches($Dn, '(?i)(?:^|,)DC=([^,]+)') | ForEach-Object { $_.Groups[1].Value }) -join '.').ToLowerInvariant()
+    $hit = @($Configs | Where-Object { "$($_.Name)".ToLowerInvariant() -eq $domain })
+    if ($hit.Count) { return $hit[0] }
+    if (@($Configs).Count -eq 1) { return @($Configs)[0] }
+    $null
+}
+
+# Would an object in this container (with these direct group memberships) be synchronized?
+# InScope: $true / $false / $null (unknown). Group: the Cloud Sync scoping group to add it to, if that fixes it.
+function Test-ObjectInSyncScope {
+    param([string]$ContainerDn, [string[]]$MemberOf = @(), [hashtable]$Ctx)
+    $result = { param($in, $reason, $group = '', $cfg = $null) [pscustomobject]@{ InScope = $in; Reason = $reason; Group = $group; Config = $cfg } }
+    if ($Ctx.Engine -eq 'Cloud') {
+        $cfg = Select-CloudSyncConfig -Dn $ContainerDn -Configs $Ctx.CloudSync
+        if (-not $cfg) { return (& $result $null "No Cloud Sync configuration found for the domain of $ContainerDn.") }
+        $dn = ",$ContainerDn".ToLowerInvariant()
+        $under = @($cfg.Containers | Where-Object { $c = ",$_".ToLowerInvariant(); $dn -eq $c -or $dn.EndsWith($c) })
+        if (@($cfg.Containers).Count -and -not $under.Count) { return (& $result $false "Cloud Sync configuration '$($cfg.Name)' only synchronizes the OUs $($cfg.Containers -join '; ')." '' $cfg) }
+        if (@($cfg.Groups).Count) {
+            $mo = @($MemberOf | ForEach-Object { "$_".ToLowerInvariant() })
+            if (-not @($cfg.Groups | Where-Object { $mo -contains "$_".ToLowerInvariant() }).Count) {
+                return (& $result $false "Cloud Sync configuration '$($cfg.Name)' only synchronizes direct members of $($cfg.Groups -join '; ')." @($cfg.Groups)[0] $cfg)
+            }
+        }
+        return (& $result $true '' '' $cfg)
+    }
+    if (-not $Ctx.Sync) { return (& $result $null 'Sync scope not checked (no Entra Connect Sync server entered).') }
+    $in = Test-OuInSyncScope -OuDn $ContainerDn -Partitions $Ctx.Sync.Partitions
+    if ($in -eq $true) { return (& $result $true '') }
+    if ($in -eq $false) { return (& $result $false "$ContainerDn is not included (or is excluded) in the Entra Connect sync scope.") }
+    & $result $null "No Entra Connect partition covers $ContainerDn - check the sync scope."
+}
+
+# What has to happen so the object is synchronized: nothing, add it to the Cloud Sync scoping group, or move it.
+# New users: an OU outside the scope is refused. Existing users outside the scope may be moved to -TargetOu.
+function Get-CloudScopeStep {
+    param([string]$ContainerDn, [string[]]$MemberOf = @(), [string]$TargetOu, [hashtable]$Ctx, [switch]$Existing)
+    $engine = Get-CloudEngineName $Ctx.Engine
+    $s = Test-ObjectInSyncScope -ContainerDn $ContainerDn -MemberOf $MemberOf -Ctx $Ctx
+    if ($s.InScope -eq $true) { return $null }
+    if ($null -eq $s.InScope) { Write-Log $s.Reason WARN; return $null }
+    if ($s.Group) { return [pscustomobject]@{ Kind = 'Group'; Target = $s.Group; Reason = $s.Reason } }
+    if ($Existing -and $TargetOu) {
+        $t = Test-ObjectInSyncScope -ContainerDn $TargetOu -MemberOf $MemberOf -Ctx $Ctx
+        if ($t.InScope -eq $false) { throw "OU $TargetOu is not in the $engine sync scope either. $($t.Reason)" }
+        if ($t.Group) { return [pscustomobject]@{ Kind = 'Group'; Target = $t.Group; Reason = $t.Reason } }
+        return [pscustomobject]@{ Kind = 'Move'; Target = $TargetOu; Reason = $s.Reason }
+    }
+    if ($Existing) { Write-Log "The AD user is outside the $engine sync scope ($($s.Reason)). After the link, move it into a synchronized OU - the next sync then matches it." WARN; return $null }
+    throw "OU $ContainerDn is not in the $engine sync scope - the user would never reach Entra ID. Pick an OU that is synchronized. $($s.Reason)"
+}
+
+function Invoke-CloudScopeStep {
+    param($Step, [string]$Dn)
+    if (-not $Step) { return $Dn }
+    if ($Step.Kind -eq 'Group') {
+        Invoke-Step "Add '$Dn' to the Cloud Sync scoping group '$($Step.Target)' (ADSI)" { Add-AdGroupMemberDn -GroupDn $Step.Target -MemberDn $Dn }
+        if (-not (Test-DryRun)) { Write-Log "Rollback (before the next sync): Remove-ADGroupMember -Identity '$($Step.Target)' -Members '$Dn' -Confirm:`$false" CMD }
+        return $Dn
+    }
+    $rdn = @($Dn -split '(?<!\\),', 2)[0]
+    $old = Get-ParentDn $Dn
+    Invoke-Step "Move '$Dn' to '$($Step.Target)' (ADSI)" { Move-AdObjectToOu -Dn $Dn -OuDn $Step.Target }
+    $newDn = "$rdn,$($Step.Target)"
+    if (-not (Test-DryRun)) { Write-Log "Rollback (before the next sync): Move-ADObject -Identity '$newDn' -TargetPath '$old'" CMD }
+    $newDn
+}
+
+# --- Plans (read-only) ---
 # The proxy addresses the on-premises object gets: every cloud SMTP/X500/SIP address except *.onmicrosoft.com
 # (Exchange Online adds its own) - plus the remote routing address and the cloud mailbox's LegacyExchangeDN as X500.
 function Get-CloudLinkAddresses {
@@ -4837,9 +4995,66 @@ function Get-CloudLinkAddresses {
     @($list | Where-Object { $k = "$_".ToLowerInvariant(); if ($seen[$k]) { $false } else { $seen[$k] = $true; $true } })
 }
 
-function ConvertTo-SourceAnchor { param([guid]$Guid) [Convert]::ToBase64String($Guid.ToByteArray()) }
+# On-premises users that are this mailbox's person: same UPN, or the primary address as their mail attribute.
+function Find-OnPremUsersFor {
+    param([string]$Upn, [string]$Primary)
+    $seen = [ordered]@{}
+    foreach ($f in "UserPrincipalName -eq '$(ConvertTo-OPathValue $Upn)'", "WindowsEmailAddress -eq '$(ConvertTo-OPathValue $Primary)'") {
+        foreach ($u in @(Get-User -Filter $f -ResultSize 5 -ErrorAction SilentlyContinue)) { $k = "$($u.Guid)"; if (-not $seen.Contains($k)) { $seen[$k] = $u } }
+    }
+    @($seen.Values)
+}
 
-# Read-only plan for one cloud mailbox: what the on-premises object would look like and what blocks soft / hard match.
+# Why an on-premises object can't be used: $null = a plain AD user (User / DisabledUser) that can be mail-enabled.
+function Get-OnPremUserProblem {
+    param($OnPrem)
+    $t = "$($OnPrem.RecipientTypeDetails)"
+    switch -Regex ($t) {
+        '^(User|DisabledUser)$' { return $null }
+        '^Remote' { return "On-premises user '$($OnPrem.Name)' is already a $t, but the cloud mailbox isn't linked to it - check its sync scope, the sync errors and its ExchangeGuid." }
+        '^MailUser$' { return "On-premises user '$($OnPrem.Name)' is a mail user. Enable-RemoteMailbox needs a user without Exchange attributes: run Disable-MailUser first (it removes its email addresses), then Find again." }
+        'Mailbox$' { return "On-premises user '$($OnPrem.Name)' also has an on-premises $t - the mailbox exists in both places. Follow Microsoft's article 'How to recover when a mailbox exists in both Exchange Online and on-premises'; not handled here." }
+        default { return "On-premises object '$($OnPrem.Name)' ($t) already uses this UPN or address." }
+    }
+}
+
+# Shared part of every plan: routing address, addresses, accepted domain, conflicts, mailbox type.
+function Get-CloudLinkBasics {
+    param($Mailbox, [hashtable]$Ctx, [string]$OwnGuid, $Block)
+    $primary = "$($Mailbox.PrimarySmtpAddress)"; $alias = "$($Mailbox.Alias)"
+    $pDomain = ($primary -split '@')[-1].ToLowerInvariant()
+    if ($Ctx.Accepted -notcontains $pDomain) { $Block.Add("The primary address domain $pDomain is not an accepted domain on-premises.") }
+    $existing = @($Mailbox.EmailAddresses | Where-Object { "$_" -match '^smtp:.+@.+\.mail\.onmicrosoft\.com$' } | ForEach-Object { "$_" -replace '^smtp:', '' })
+    $routing = if ($existing) { $existing[0] } elseif ($Ctx.RoutingDomain) { "$alias@$($Ctx.RoutingDomain)" } else { '' }
+    if (-not $routing) { $Block.Add('No remote routing domain (*.mail.onmicrosoft.com) is an accepted domain on-premises - has the Hybrid Configuration Wizard run?') }
+    $addresses = @(Get-CloudLinkAddresses -Mailbox $Mailbox -RemoteRouting $routing)
+    foreach ($a in @($addresses | Where-Object { $_ -match '^smtp:' } | ForEach-Object { ($_ -split ':', 2)[1] })) {
+        foreach ($r in @(Get-Recipient -Filter "EmailAddresses -eq 'smtp:$(ConvertTo-OPathValue $a)'" -ResultSize 5 -ErrorAction SilentlyContinue)) {
+            if ($OwnGuid -and "$($r.Guid)" -eq $OwnGuid) { continue }
+            $Block.Add("On-premises $($r.RecipientTypeDetails) '$($r.Name)' already has $a$(if ("$($r.RecipientTypeDetails)" -match 'Contact') { ' - often a contact made for mail routing: remove it (or its address) first' }).")
+        }
+    }
+    if ("$($Mailbox.RecipientTypeDetails)" -notin 'UserMailbox', 'SharedMailbox', 'RoomMailbox', 'EquipmentMailbox') { $Block.Add("Mailbox type $($Mailbox.RecipientTypeDetails) is not supported here.") }
+    $arch = "$($Mailbox.ArchiveGuid)"
+    @{ Routing = $routing; Addresses = $addresses
+        ArchiveGuid = $(if ("$($Mailbox.ArchiveStatus)" -eq 'Active' -and $arch -and $arch -ne [guid]::Empty.ToString()) { $arch } else { '' }) }
+}
+
+function New-CloudPlanObject {
+    param($Mailbox, [hashtable]$Basics, [string]$Kind, [string]$Method, [string]$Status, [hashtable]$Extra, $Block, $SoftBlock, $HardBlock, $Warn)
+    $alias = "$($Mailbox.Alias)"
+    $o = [ordered]@{ Name = "$($Mailbox.Name)"; DisplayName = "$($Mailbox.DisplayName)"; Alias = $alias; Sam = $(if ($alias.Length -gt 20) { $alias.Substring(0, 20) } else { $alias })
+        UserPrincipalName = "$($Mailbox.UserPrincipalName)"; PrimarySmtpAddress = "$($Mailbox.PrimarySmtpAddress)"
+        Type = "$($Mailbox.RecipientTypeDetails)"; ExchangeGuid = "$($Mailbox.ExchangeGuid)"; ArchiveGuid = $Basics.ArchiveGuid
+        RemoteRouting = $Basics.Routing; Addresses = $Basics.Addresses; Kind = $Kind; OnPremises = $script:CloudKindLabel[$Kind]; Method = $Method; Status = $Status
+        Entra = $null; OnPremDn = ''; OnPremGuid = ''; OnPremUser = $null; AdFacts = $null; Anchor = ''
+        Blockers = $Block.ToArray(); SoftBlockers = $SoftBlock.ToArray(); HardBlockers = $HardBlock.ToArray(); Warnings = $Warn.ToArray()
+        Notes = (@($Block) + @($SoftBlock | ForEach-Object { "Soft: $_" }) + @($HardBlock | ForEach-Object { "Hard: $_" }) + @($Warn)) -join ' | ' }
+    foreach ($k in @($Extra.Keys)) { $o[$k] = $Extra[$k] }
+    [pscustomobject]$o
+}
+
+# Plan for a cloud-only mailbox (IsDirSynced = False): a new AD user, or an existing AD user that isn't synced.
 function Get-CloudLinkPlan {
     param($Mailbox, [hashtable]$Ctx)
     $block = New-Object System.Collections.Generic.List[string]
@@ -4847,23 +5062,32 @@ function Get-CloudLinkPlan {
     $hardBlock = New-Object System.Collections.Generic.List[string]
     $warn = New-Object System.Collections.Generic.List[string]
     $upn = "$($Mailbox.UserPrincipalName)"; $primary = "$($Mailbox.PrimarySmtpAddress)"; $alias = "$($Mailbox.Alias)"
-    $pDomain = ($primary -split '@')[-1].ToLowerInvariant(); $uDomain = ($upn -split '@')[-1].ToLowerInvariant()
-    if ($Ctx.Accepted -notcontains $pDomain) { $block.Add("The primary address domain $pDomain is not an accepted domain on-premises.") }
-    if (@($Ctx.UpnSuffixes).Count -and $Ctx.UpnSuffixes -notcontains $uDomain) { $block.Add("The UPN suffix $uDomain is not a UPN suffix of the AD forest (add it in Active Directory Domains and Trusts).") }
-    $existing = @($Mailbox.EmailAddresses | Where-Object { "$_" -match '^smtp:.+@.+\.mail\.onmicrosoft\.com$' } | ForEach-Object { "$_" -replace '^smtp:', '' })
-    $routing = if ($existing) { $existing[0] } elseif ($Ctx.RoutingDomain) { "$alias@$($Ctx.RoutingDomain)" } else { '' }
-    if (-not $routing) { $block.Add('No remote routing domain (*.mail.onmicrosoft.com) is an accepted domain on-premises - has the Hybrid Configuration Wizard run?') }
-    $sam = if ($alias.Length -gt 20) { $alias.Substring(0, 20) } else { $alias }
-    $addresses = @(Get-CloudLinkAddresses -Mailbox $Mailbox -RemoteRouting $routing)
-    # Anything on-premises already using one of the addresses, the UPN or the logon name?
-    foreach ($a in @($addresses | Where-Object { $_ -match '^smtp:' } | ForEach-Object { ($_ -split ':', 2)[1] })) {
-        foreach ($r in @(Get-Recipient -Filter "EmailAddresses -eq 'smtp:$a'" -ResultSize 5 -ErrorAction SilentlyContinue)) {
-            $block.Add("On-premises $($r.RecipientTypeDetails) '$($r.Name)' already has $a$(if ("$($r.RecipientTypeDetails)" -match 'Contact') { ' - often a contact made for mail routing: remove it (or its address) first' }).")
+    $kind = 'New'; $onp = $null; $ad = $null; $anchor = ''
+    $cands = @(Find-OnPremUsersFor -Upn $upn -Primary $primary)
+    if ($cands.Count -gt 1) { $block.Add("Several on-premises users match this mailbox ($(($cands | ForEach-Object { "'$($_.Name)' $($_.UserPrincipalName)" }) -join ', ')) - clean that up first.") }
+    elseif ($cands.Count -eq 1) {
+        $onp = $cands[0]
+        $problem = Get-OnPremUserProblem $onp
+        if ($problem) { $block.Add($problem) } else { $kind = 'Existing' }
+    }
+    if ($kind -eq 'Existing') {
+        try { $ad = Get-AdUserFacts -Guid "$($onp.Guid)" }
+        catch { $warn.Add("AD user not read ($($_.Exception.Message)): source anchor and sync scope unknown."); $hardBlock.Add('Source anchor of the AD user unknown.') }
+        if ("$($onp.UserPrincipalName)" -and "$($onp.UserPrincipalName)" -ne $upn) { $warn.Add("The AD user's UPN is $($onp.UserPrincipalName): after the match the user signs in with that name (soft match uses the primary SMTP address).") }
+        if ($ad) {
+            $anchor = Get-SourceAnchorFor -AdFacts $ad -Ctx $Ctx
+            $s = Test-ObjectInSyncScope -ContainerDn (Get-ParentDn $ad.Dn) -MemberOf $ad.MemberOf -Ctx $Ctx
+            if ($s.InScope -eq $true) { $warn.Add('The AD user is already in the sync scope but not in Entra ID - probably a sync error (check the export errors); the next sync after the link tries again.') }
+            elseif ($s.InScope -eq $false) { $warn.Add("The AD user is outside the sync scope ($($s.Reason))$(if ($s.Group) { ' - the link adds it to the scoping group' } else { ' - enter a synchronized OU to move it there, or move it yourself after the link' }).") }
         }
     }
-    foreach ($u in @(Get-User -Filter "UserPrincipalName -eq '$upn'" -ResultSize 5 -ErrorAction SilentlyContinue)) { $block.Add("On-premises user '$($u.Name)' already has the UPN $upn - link that user instead (Enable-RemoteMailbox), not covered here.") }
-    foreach ($u in @(Get-User -Filter "SamAccountName -eq '$sam'" -ResultSize 5 -ErrorAction SilentlyContinue)) { $block.Add("The logon name $sam is used by on-premises user '$($u.Name)'.") }
-    if ("$($Mailbox.RecipientTypeDetails)" -notin 'UserMailbox', 'SharedMailbox', 'RoomMailbox', 'EquipmentMailbox') { $block.Add("Mailbox type $($Mailbox.RecipientTypeDetails) is not supported here.") }
+    else {
+        $uDomain = ($upn -split '@')[-1].ToLowerInvariant()
+        if (@($Ctx.UpnSuffixes).Count -and $Ctx.UpnSuffixes -notcontains $uDomain) { $block.Add("The UPN suffix $uDomain is not a UPN suffix of the AD forest (add it in Active Directory Domains and Trusts).") }
+        $sam = if ($alias.Length -gt 20) { $alias.Substring(0, 20) } else { $alias }
+        if (-not $cands.Count) { foreach ($u in @(Get-User -Filter "SamAccountName -eq '$(ConvertTo-OPathValue $sam)'" -ResultSize 5 -ErrorAction SilentlyContinue)) { $block.Add("The logon name $sam is used by on-premises user '$($u.Name)'.") } }
+    }
+    $basics = Get-CloudLinkBasics -Mailbox $Mailbox -Ctx $Ctx -OwnGuid $(if ($onp) { "$($onp.Guid)" } else { '' }) -Block $block
     if ($Ctx.Features) {
         if ($Ctx.Features.BlockSoftMatch) { $softBlock.Add('The tenant blocks soft match (BlockSoftMatchEnabled).') }
         if ($Ctx.Features.BlockHardMatch) { $hardBlock.Add('The tenant blocks hard match takeover (BlockCloudObjectTakeoverThroughHardMatchEnabled).') }
@@ -4878,31 +5102,64 @@ function Get-CloudLinkPlan {
             elseif (-not $entra.RolesKnown) { $warn.Add('Directory roles not readable - Entra ID refuses to match accounts with admin roles.') }
             if ($entra.ImmutableId) { $softBlock.Add("Already has onPremisesImmutableId $($entra.ImmutableId) from an earlier sync - soft match would fail (InvalidSoftMatch); use hard match."); $warn.Add('Hard match replaces the old onPremisesImmutableId.') }
         }
+        if ($anchor -and $entra) {
+            try {
+                foreach ($d in @(Find-EntraUsersByAnchor $anchor)) { if ("$($d.id)" -ne $entra.Id) { $block.Add("The AD user is already synchronized to Entra ID as a SECOND user $($d.userPrincipalName). Not handled here: decide which account keeps the mailbox, then remove the other one.") } }
+            }
+            catch { $warn.Add("Entra ID not searched for the AD user's anchor: $($_.Exception.Message)") }
+        }
     }
-    if ($Ctx.Sync) {
+    if ($Ctx.Engine -ne 'Cloud' -and $Ctx.Sync) {
         if ($Ctx.Sync.Anchor -and $Ctx.Sync.Anchor -notin 'mS-DS-ConsistencyGuid', 'objectGUID') { $hardBlock.Add("The sync server uses $($Ctx.Sync.Anchor) as source anchor - the tool only computes objectGUID / mS-DS-ConsistencyGuid anchors.") }
     }
-    elseif ($Ctx.SyncError) { $warn.Add("Sync server not read: $($Ctx.SyncError)") }
+    elseif ($Ctx.SyncError) { $warn.Add("Sync configuration not read: $($Ctx.SyncError)") }
     $method = if ($block.Count) { '' } elseif (-not $softBlock.Count) { 'Soft' } elseif (-not $hardBlock.Count) { 'Hard' } else { '' }
     $status = if ($block.Count) { 'Blocked' } elseif (-not $method) { 'Blocked (matching)' } else { "Ready ($($method.ToLowerInvariant()) match)" }
-    $arch = "$($Mailbox.ArchiveGuid)"
-    [pscustomobject]@{ Name = "$($Mailbox.Name)"; DisplayName = "$($Mailbox.DisplayName)"; Alias = $alias; Sam = $sam; UserPrincipalName = $upn; PrimarySmtpAddress = $primary
-        Type = "$($Mailbox.RecipientTypeDetails)"; ExchangeGuid = "$($Mailbox.ExchangeGuid)"
-        ArchiveGuid = $(if ("$($Mailbox.ArchiveStatus)" -eq 'Active' -and $arch -and $arch -ne [guid]::Empty.ToString()) { $arch } else { '' })
-        RemoteRouting = $routing; Addresses = $addresses; Method = $method; Status = $status; Entra = $entra
-        Blockers = $block.ToArray(); SoftBlockers = $softBlock.ToArray(); HardBlockers = $hardBlock.ToArray(); Warnings = $warn.ToArray()
-        Notes = (@($block) + @($softBlock | ForEach-Object { "Soft: $_" }) + @($hardBlock | ForEach-Object { "Hard: $_" }) + @($warn)) -join ' | ' }
+    New-CloudPlanObject -Mailbox $Mailbox -Basics $basics -Kind $kind -Method $method -Status $status -Block $block -SoftBlock $softBlock -HardBlock $hardBlock -Warn $warn `
+        -Extra @{ Entra = $entra; OnPremUser = $onp; AdFacts = $ad; Anchor = $anchor; OnPremDn = $(if ($onp) { "$($onp.DistinguishedName)" } else { '' }); OnPremGuid = $(if ($onp) { "$($onp.Guid)" } else { '' }) }
+}
+
+# Plan for a mailbox whose user is already synchronized from AD, but the AD user was never mail-enabled
+# (licensed in the cloud): Enable-RemoteMailbox + ExchangeGuid, no matching.
+function Get-SyncedLinkPlan {
+    param($Mailbox, [hashtable]$Ctx)
+    $block = New-Object System.Collections.Generic.List[string]
+    $none = New-Object System.Collections.Generic.List[string]
+    $warn = New-Object System.Collections.Generic.List[string]
+    $upn = "$($Mailbox.UserPrincipalName)"
+    $onp = @(Get-User -Filter "UserPrincipalName -eq '$(ConvertTo-OPathValue $upn)'" -ResultSize 2 -ErrorAction SilentlyContinue)
+    if (-not $onp.Count) { $block.Add("No on-premises user has the UPN $upn (alternate login ID?) - not handled here.") }
+    elseif ($onp.Count -gt 1) { $block.Add("Several on-premises users have the UPN $upn.") }
+    else { $problem = Get-OnPremUserProblem $onp[0]; if ($problem) { $block.Add($problem) } }
+    $own = if ($onp.Count -eq 1) { $onp[0] } else { $null }
+    $basics = Get-CloudLinkBasics -Mailbox $Mailbox -Ctx $Ctx -OwnGuid $(if ($own) { "$($own.Guid)" } else { '' }) -Block $block
+    $status = if ($block.Count) { 'Blocked' } else { 'Ready (already synced)' }
+    New-CloudPlanObject -Mailbox $Mailbox -Basics $basics -Kind 'Synced' -Method 'None' -Status $status -Block $block -SoftBlock $none -HardBlock $none -Warn $warn `
+        -Extra @{ OnPremUser = $own; OnPremDn = $(if ($own) { "$($own.DistinguishedName)" } else { '' }); OnPremGuid = $(if ($own) { "$($own.Guid)" } else { '' }) }
 }
 
 function Get-CloudLinkContext {
     param([switch]$WithGraph)
+    $engine = Get-CloudEngine
     $accepted = @(Get-AcceptedDomain -ErrorAction Stop | ForEach-Object { "$($_.DomainName)".ToLowerInvariant() })
-    $ctx = @{ Accepted = $accepted; RoutingDomain = @($accepted | Where-Object { $_ -like '*.mail.onmicrosoft.com' })[0]; UpnSuffixes = @(Get-OnPremUpnSuffixes)
-        Graph = $false; Features = $null; Sync = $null; SyncError = '' }
-    if ($WithGraph) {
-        Connect-GraphSession
+    $ctx = @{ Engine = $engine; Accepted = $accepted; RoutingDomain = @($accepted | Where-Object { $_ -like '*.mail.onmicrosoft.com' })[0]; UpnSuffixes = @(Get-OnPremUpnSuffixes)
+        Graph = $false; Features = $null; Sync = $null; CloudSync = $null; SyncError = '' }
+    if ($WithGraph -or $engine -eq 'Cloud') {
+        Connect-GraphSession -Scopes @(Get-CloudGraphScopes)
         $ctx.Graph = $true
         try { $ctx.Features = Get-EntraSyncFeatures } catch { Write-Log "Tenant sync features not read: $($_.Exception.Message)" WARN }
+    }
+    if ($engine -eq 'Cloud') {
+        try {
+            $ctx.CloudSync = @(Get-CloudSyncInfo)
+            foreach ($c in $ctx.CloudSync) {
+                $scope = if ($c.Containers.Count) { "OUs $($c.Containers -join '; ')" } elseif ($c.Groups.Count) { "direct members of $($c.Groups -join '; ')" } else { 'all users' }
+                $bad = $c.Quarantined -or ($c.State -and $c.State -ne 'Active')
+                Write-Log ("Cloud Sync configuration '{0}': job {1} ({2}){3}, scope: {4}." -f $c.Name, $c.State, $c.Status, $(if ($c.Quarantined) { ', QUARANTINED' }), $scope) $(if ($bad) { 'WARN' } else { 'INFO' })
+            }
+        }
+        catch { $ctx.SyncError = $_.Exception.Message; Write-Log "Cloud Sync configuration not read: $($ctx.SyncError)" WARN }
+        return $ctx
     }
     $srv = "$($script:ui.SyncServerBox.Text)".Trim()
     if ($srv) {
@@ -4917,23 +5174,31 @@ function Get-CloudLinkContext {
 }
 
 function Update-CloudGrid {
-    $script:ui.CloudGrid.ItemsSource = (ConvertTo-DataTable @($script:CloudRows) @('Status', 'Name', 'UserPrincipalName', 'PrimarySmtpAddress', 'Type', 'Notes')).DefaultView
+    $script:ui.CloudGrid.ItemsSource = (ConvertTo-DataTable @($script:CloudRows) @('Status', 'OnPremises', 'Name', 'UserPrincipalName', 'PrimarySmtpAddress', 'Type', 'Notes')).DefaultView
 }
 
 function Set-CloudRow { param($Row) $script:CloudRows = @($script:CloudRows | ForEach-Object { if ($_.PrimarySmtpAddress -eq $Row.PrimarySmtpAddress) { $Row } else { $_ } }); Update-CloudGrid }
 
-# Tab 7 "Find cloud mailboxes": Exchange Online mailboxes that are not synchronized from AD (read-only).
+# Tab 7 "Find mailboxes": cloud-only mailboxes, and synced mailboxes without an on-premises remote mailbox (read-only).
 function Find-CloudOnlyMailboxes {
     Assert-Exchange
     Connect-ExoSession
     $ctx = Get-CloudLinkContext -WithGraph:([bool]$script:ui.CloudGraphCheck.IsChecked)
     Write-Log 'Reading Exchange Online mailboxes that are not synchronized from AD (IsDirSynced = False)...'
     $mbx = @(Invoke-Exo Get Mailbox @{ ResultSize = 'Unlimited'; Filter = 'IsDirSynced -eq $false' } | Where-Object { "$($_.RecipientTypeDetails)" -ne 'DiscoveryMailbox' })
-    $script:CloudRows = @(foreach ($m in $mbx) { Get-CloudLinkPlan -Mailbox $m -Ctx $ctx })
+    $rows = @(foreach ($m in $mbx) { Get-CloudLinkPlan -Mailbox $m -Ctx $ctx })
+    Write-Log 'Reading synchronized Exchange Online mailboxes and the on-premises remote mailboxes, to find synced users that were never mail-enabled on-premises...'
+    $known = @{}
+    foreach ($r in @(Get-RemoteMailbox -ResultSize Unlimited -ErrorAction Stop)) { $known["$($r.UserPrincipalName)".ToLowerInvariant()] = 1; $known["$($r.ExchangeGuid)"] = 1 }
+    $synced = @(Invoke-Exo Get Mailbox @{ ResultSize = 'Unlimited'; Filter = 'IsDirSynced -eq $true' } | Where-Object {
+            "$($_.RecipientTypeDetails)" -ne 'DiscoveryMailbox' -and -not $known.ContainsKey("$($_.UserPrincipalName)".ToLowerInvariant()) -and -not $known.ContainsKey("$($_.ExchangeGuid)") })
+    $rows += @(foreach ($m in $synced) { Get-SyncedLinkPlan -Mailbox $m -Ctx $ctx })
+    $script:CloudRows = $rows
     Update-CloudGrid
-    $ready = @($script:CloudRows | Where-Object { $_.Status -like 'Ready*' }).Count
-    Write-Log "Cloud-only mailboxes: $($script:CloudRows.Count), ready to link: $ready, blocked: $($script:CloudRows.Count - $ready)." $(if ($script:CloudRows.Count -eq $ready) { 'OK' } else { 'WARN' })
-    foreach ($r in $script:CloudRows) { Write-Log "  $($r.Status): $($r.UserPrincipalName) [$($r.Type)]$(if ($r.Notes) { ' - ' + $r.Notes })" }
+    $ready = @($rows | Where-Object { $_.Status -like 'Ready*' }).Count
+    Write-Log ("Mailboxes without an on-premises object: {0} (new AD user {1}, existing AD user {2}, already synced {3}); ready to link: {4}, blocked: {5}." -f $rows.Count,
+        @($rows | Where-Object Kind -eq 'New').Count, @($rows | Where-Object Kind -eq 'Existing').Count, @($rows | Where-Object Kind -eq 'Synced').Count, $ready, ($rows.Count - $ready)) $(if ($rows.Count -eq $ready) { 'OK' } else { 'WARN' })
+    foreach ($r in $rows) { Write-Log "  $($r.Status) [$($r.OnPremises)]: $($r.UserPrincipalName) [$($r.Type)]$(if ($r.Notes) { ' - ' + $r.Notes })" }
 }
 
 function Get-SelectedCloudRows {
@@ -4941,111 +5206,256 @@ function Get-SelectedCloudRows {
     @($script:CloudRows | Where-Object { $keys -contains $_.PrimarySmtpAddress })
 }
 
-# Tab 7 "Create on-premises object...": one user at a time.
+# Profile attributes to copy from the cloud user. With -OnPrem only those that are empty in AD (AD wins after the match).
+function Get-CloudProfileAttributes {
+    param([string]$Upn, $OnPrem)
+    $u = @(Invoke-Exo Get User @{ Identity = $Upn })[0]
+    $attrs = [ordered]@{}
+    foreach ($k in 'FirstName', 'LastName', 'Initials', 'Title', 'Department', 'Company', 'Office', 'Phone', 'MobilePhone', 'Fax', 'StreetAddress', 'City', 'StateOrProvince', 'PostalCode', 'CountryOrRegion') {
+        if (-not ($u -and "$($u.$k)".Trim())) { continue }
+        if ($OnPrem -and "$($OnPrem.$k)".Trim()) { continue }
+        $attrs[$k] = "$($u.$k)".Trim()
+    }
+    $attrs
+}
+
+function Set-CloudLinkProfile {
+    param($Attrs, [string]$Id, [string]$Dc, [string[]]$Skip = @())
+    $up = @{ Identity = $Id }
+    foreach ($k in $Attrs.Keys) { if ($k -notin $Skip) { $up[$k] = $Attrs[$k] } }
+    if ($up.Count -lt 2) { return }
+    if ($Dc) { $up.DomainController = $Dc }
+    $shown = ($up.Keys | Where-Object { $_ -notin 'Identity', 'DomainController' } | ForEach-Object { "-$_ '$($up[$_])'" }) -join ' '
+    try { Invoke-Step "Set-User -Identity '$Id' $shown" { Set-User @up -ErrorAction Stop } }
+    catch { Write-Log "Profile attributes not copied: $($_.Exception.Message) - set them in AD before the sync, or the cloud values are cleared." WARN }
+}
+
+# Set-RemoteMailbox: the cloud mailbox's ExchangeGuid (and ArchiveGuid) and every address, policy off.
+function Set-CloudLinkMailbox {
+    param($Plan, [string]$Id, [string]$Dc, [string]$Undo)
+    $sp = @{ Identity = $Id; ExchangeGuid = [guid]$Plan.ExchangeGuid; EmailAddressPolicyEnabled = $false; EmailAddresses = $Plan.Addresses }
+    if ($Plan.ArchiveGuid) { $sp.ArchiveGuid = [guid]$Plan.ArchiveGuid }
+    if ($Dc) { $sp.DomainController = $Dc }
+    try {
+        Invoke-Step "Set-RemoteMailbox -Identity '$Id' -ExchangeGuid $($Plan.ExchangeGuid)$(if ($Plan.ArchiveGuid) { " -ArchiveGuid $($Plan.ArchiveGuid)" }) -EmailAddressPolicyEnabled `$false -EmailAddresses $($Plan.Addresses -join ',')" { Set-RemoteMailbox @sp -ErrorAction Stop }
+    }
+    catch { throw "The on-premises object was mail-enabled, but setting ExchangeGuid failed: $($_.Exception.Message). Fix this BEFORE the next directory sync, or undo it ($Undo), otherwise Exchange Online may see a second mailbox request." }
+}
+
+function Invoke-CloudHardMatchStep {
+    param($Plan, [string]$Anchor, $GraphFacts)
+    $old = "$($GraphFacts.ImmutableId)"
+    Invoke-Step "Graph: PATCH /users/$($GraphFacts.Id) onPremisesImmutableId = $Anchor" {
+        [void](Invoke-Graph -Method PATCH -Uri "https://graph.microsoft.com/v1.0/users/$($GraphFacts.Id)" -Body @{ onPremisesImmutableId = $Anchor })
+        $back = Get-EntraUserFacts -UserPrincipalName $Plan.UserPrincipalName
+        if ($back.ImmutableId -ne $Anchor) { throw "onPremisesImmutableId reads back as '$($back.ImmutableId)', expected $Anchor." }
+    }
+    if (-not (Test-DryRun)) { Write-Log "Rollback (before the sync): Graph PATCH /users/$($GraphFacts.Id) onPremisesImmutableId = $(if ($old) { "'$old'" } else { 'null' })" CMD }
+}
+
+function Get-CloudTypeSwitch { param([string]$Type) switch ($Type) { 'SharedMailbox' { 'Shared' } 'RoomMailbox' { 'Room' } 'EquipmentMailbox' { 'Equipment' } default { '' } } }
+
+function Get-CloudMatchText {
+    param($Plan, [string]$Want, [string]$AnchorText)
+    if ($Want -eq 'Hard') { return "`nEntra ID (Graph):`n- onPremisesImmutableId of the cloud user = $AnchorText, so the first sync hard-matches it.`n" }
+    "`nThe first sync soft-matches the AD user to the cloud user by the primary SMTP address $($Plan.PrimarySmtpAddress).`n"
+}
+
+function Get-CloudScopeText {
+    param($Step)
+    if (-not $Step) { return '' }
+    if ($Step.Kind -eq 'Group') { return "- Add the AD user to the Cloud Sync scoping group $($Step.Target) (last step - that brings it into scope)`n" }
+    "- Move the AD user to $($Step.Target) (last step - that brings it into scope)`n"
+}
+
+# Tab 7 "Link selected...": one user at a time.
 function Invoke-CloudMailboxLink {
     Assert-Exchange
     $sel = @(Get-SelectedCloudRows)
     if ($sel.Count -ne 1) { throw 'Select exactly one mailbox in the list (one user at a time).' }
     $want = if ($script:ui.CloudHardRadio.IsChecked) { 'Hard' } else { 'Soft' }
-    $ouText = "$($script:ui.CloudOuBox.Text)".Trim()
-    if (-not $ouText) { throw 'Enter the OU for the new AD user. It must be in the Entra Connect sync scope.' }
-    $ou = @(Get-OrganizationalUnit -Identity $ouText -SingleNodeOnly -ErrorAction Stop)[0]
-    $ouDn = "$($ou.DistinguishedName)"
     # Fresh read: the list may be old.
     Connect-ExoSession
     $ctx = Get-CloudLinkContext -WithGraph:($want -eq 'Hard' -or [bool]$script:ui.CloudGraphCheck.IsChecked)
     $m = @(Invoke-Exo Get Mailbox @{ Identity = $sel[0].PrimarySmtpAddress })[0]
     if (-not $m) { throw "Exchange Online mailbox $($sel[0].PrimarySmtpAddress) not found." }
-    if ($m.IsDirSynced) { throw "$($m.UserPrincipalName) is already synchronized from AD." }
-    $plan = Get-CloudLinkPlan -Mailbox $m -Ctx $ctx
+    $plan = if ($m.IsDirSynced) { Get-SyncedLinkPlan -Mailbox $m -Ctx $ctx } else { Get-CloudLinkPlan -Mailbox $m -Ctx $ctx }
     Set-CloudRow $plan
-    $mb = if ($want -eq 'Soft') { $plan.SoftBlockers } else { $plan.HardBlockers }
+    if ($plan.Kind -eq 'Synced') { $want = 'None' }
+    $mb = switch ($want) { 'Soft' { @($plan.SoftBlockers) } 'Hard' { @($plan.HardBlockers) } default { @() } }
     if ($plan.Blockers.Count -or $mb.Count) { throw "Not linked - fix this first:`n- $((@($plan.Blockers) + @($mb)) -join "`n- ")" }
-    if ($ctx.Sync) {
-        if ($ctx.Sync.Staging) { throw 'The Entra Connect server is in staging mode and exports nothing - use the active sync server.' }
-        $in = Test-OuInSyncScope -OuDn $ouDn -Partitions $ctx.Sync.Partitions
-        if ($in -eq $false) { throw "OU $ouDn is not in the Entra Connect sync scope - the user would never reach Entra ID. Pick an OU that is synchronized." }
-        if ($null -eq $in) { Write-Log "No Entra Connect partition covers $ouDn - check the sync scope." WARN }
-    }
-    else { Write-Log "Sync scope not checked (no sync server entered): $ouDn must be synchronized by Entra Connect." WARN }
-    $u = @(Invoke-Exo Get User @{ Identity = $plan.UserPrincipalName })[0]
-    $isUser = $plan.Type -eq 'UserMailbox'
-    $initialPw = $script:ui.CloudPasswordBox.SecurePassword
-    if ($isUser -and $initialPw.Length -lt 8) { throw 'Enter an initial password for the new AD user (at least 8 characters, AD password policy applies).' }
-    $typeSwitch = switch ($plan.Type) { 'SharedMailbox' { 'Shared' } 'RoomMailbox' { 'Room' } 'EquipmentMailbox' { 'Equipment' } default { '' } }
+    if ($want -ne 'None' -and $ctx.Engine -ne 'Cloud' -and $ctx.Sync -and $ctx.Sync.Staging) { throw 'The Entra Connect server is in staging mode and exports nothing - use the active sync server.' }
     $graphFacts = $plan.Entra
     if ($want -eq 'Hard') {
-        Connect-GraphSession -Scopes @($script:GraphReadScopes + 'User.ReadWrite.All')
+        Connect-GraphSession -Scopes @(@(Get-CloudGraphScopes) + 'User.ReadWrite.All')
         if (-not $graphFacts) { $graphFacts = Get-EntraUserFacts -UserPrincipalName $plan.UserPrincipalName }
     }
-    $attrs = [ordered]@{}
-    foreach ($k in 'FirstName', 'LastName', 'Initials', 'Title', 'Department', 'Company', 'Office', 'Phone', 'MobilePhone', 'Fax', 'StreetAddress', 'City', 'StateOrProvince', 'PostalCode', 'CountryOrRegion') {
-        if ($u -and "$($u.$k)".Trim()) { $attrs[$k] = "$($u.$k)".Trim() }
+    $ouText = "$($script:ui.CloudOuBox.Text)".Trim()
+    $ouDn = if ($ouText) { "$(@(Get-OrganizationalUnit -Identity $ouText -SingleNodeOnly -ErrorAction Stop)[0].DistinguishedName)" } else { '' }
+    switch ($plan.Kind) {
+        'New' { Invoke-CloudLinkNew -Plan $plan -Ctx $ctx -Want $want -OuDn $ouDn -GraphFacts $graphFacts }
+        'Existing' { Invoke-CloudLinkExisting -Plan $plan -Ctx $ctx -Want $want -OuDn $ouDn -GraphFacts $graphFacts }
+        'Synced' { Invoke-CloudLinkSynced -Plan $plan }
     }
-    $pwNote = if ($isUser) { "`n- PASSWORD: with password hash sync, the AD password you entered REPLACES the user's current cloud password at the next sync. Tell the user$(if ($script:ui.CloudMustChangeCheck.IsChecked) { ' (must change it at next logon on-premises)' })." } else { "`n- $($plan.Type): the AD account is created disabled, without a password." }
-    $msg = "Link the Exchange Online mailbox of $($plan.UserPrincipalName) to a NEW on-premises object ($want match)?`n`n" +
-    "On-premises (EMS):`n- New-RemoteMailbox $(if ($typeSwitch) { "-$typeSwitch " })'$($plan.Name)' in $ouDn, UPN $($plan.UserPrincipalName), alias $($plan.Alias), logon $($plan.Sam)`n" +
-    "- Set-RemoteMailbox -ExchangeGuid $($plan.ExchangeGuid)$(if ($plan.ArchiveGuid) { " -ArchiveGuid $($plan.ArchiveGuid)" }) (the cloud mailbox's - nothing new is created in the cloud)`n" +
-    "- Addresses (email address policy off): $($plan.Addresses -join ', ')`n" +
+}
+
+function Complete-CloudLink {
+    param($Plan, [string]$Dn, [string]$Guid, [string]$Want)
+    if (-not (Test-DryRun) -and $Guid) { $script:CloudLinked[$Plan.PrimarySmtpAddress] = @{ Guid = $Guid; Dn = $Dn; Method = $Want } }
+    if (-not (Test-DryRun)) { $Plan.OnPremDn = $Dn; $Plan.OnPremGuid = $Guid }
+    $next = if ((Get-CloudEngine) -eq 'Cloud') { 'Sync now (Cloud Sync provisions it on demand)' } else { 'run a delta sync' }
+    $Plan.Status = if (Test-DryRun) { 'Dry run - nothing changed' } else { "Linked on-premises - $next, then Verify" }
+    Set-CloudRow $Plan
+    Write-Log "$(if (Test-DryRun) { '[DRY RUN] ' })$($Plan.UserPrincipalName): on-premises object $(if (Test-DryRun) { 'would be ' })ready ($($Plan.OnPremises)$(if ($Want -ne 'None') { ", $Want match" })). Next: $next, then Verify." OK
+}
+
+# New AD user: New-RemoteMailbox in a synchronized OU.
+function Invoke-CloudLinkNew {
+    param($Plan, [hashtable]$Ctx, [string]$Want, [string]$OuDn, $GraphFacts)
+    if (-not $OuDn) { throw "Enter the OU for the new AD user. It must be in the $(Get-CloudEngineName $Ctx.Engine) sync scope." }
+    $scopeStep = Get-CloudScopeStep -ContainerDn $OuDn -Ctx $Ctx
+    $isUser = $Plan.Type -eq 'UserMailbox'
+    $initialPw = $script:ui.CloudPasswordBox.SecurePassword
+    if ($isUser -and $initialPw.Length -lt 8) { throw 'Enter an initial password for the new AD user (at least 8 characters, AD password policy applies).' }
+    $typeSwitch = Get-CloudTypeSwitch $Plan.Type
+    $attrs = Get-CloudProfileAttributes -Upn $Plan.UserPrincipalName
+    $pwNote = if ($isUser) { "`n- PASSWORD: with password hash sync, the AD password you entered REPLACES the user's current cloud password at the next sync. Tell the user$(if ($script:ui.CloudMustChangeCheck.IsChecked) { ' (must change it at next logon on-premises)' })." } else { "`n- $($Plan.Type): the AD account is created disabled, without a password." }
+    $msg = "Link the Exchange Online mailbox of $($Plan.UserPrincipalName) to a NEW on-premises object ($Want match)?`n`n" +
+    "On-premises (EMS):`n- New-RemoteMailbox $(if ($typeSwitch) { "-$typeSwitch " })'$($Plan.Name)' in $OuDn, UPN $($Plan.UserPrincipalName), alias $($Plan.Alias), logon $($Plan.Sam)`n" +
+    "- Set-RemoteMailbox -ExchangeGuid $($Plan.ExchangeGuid)$(if ($Plan.ArchiveGuid) { " -ArchiveGuid $($Plan.ArchiveGuid)" }) (the cloud mailbox's - nothing new is created in the cloud)`n" +
+    "- Addresses (email address policy off): $($Plan.Addresses -join ', ')`n" +
     "- Profile copied from the cloud: $(if ($attrs.Count) { $attrs.Keys -join ', ' } else { 'none' })`n" +
-    $(if ($want -eq 'Hard') { "`nEntra ID (Graph):`n- onPremisesImmutableId of the cloud user = the new AD user's objectGUID (Base64), so the first sync hard-matches it.`n" } else { "`nThe first sync soft-matches the new AD user to the cloud user by the primary SMTP address $($plan.PrimarySmtpAddress).`n" }) +
+    (Get-CloudScopeText $scopeStep) +
+    (Get-CloudMatchText -Plan $Plan -Want $Want -AnchorText "the new AD user's objectGUID (Base64)") +
     "`nAfter the match AD is the source: attributes set in AD overwrite the cloud values.$pwNote`n`n" +
     "Rollback: only BEFORE the next sync, delete the new AD user (logged). After the sync, deleting it deletes the cloud user and its mailbox - don't.`n`n" +
-    'Then run a delta sync and click Verify.'
-    if ($plan.Warnings.Count) { $msg = "WARNING:`n- $($plan.Warnings -join "`n- ")`n`n$msg" }
-    if (-not (Confirm-Action $msg "Link $($plan.UserPrincipalName)")) { Write-Log 'Link cancelled.' WARN; return }
+    'Then use Sync now and click Verify.'
+    if ($Plan.Warnings.Count) { $msg = "WARNING:`n- $($Plan.Warnings -join "`n- ")`n`n$msg" }
+    if (-not (Confirm-Action $msg "Link $($Plan.UserPrincipalName)")) { Write-Log 'Link cancelled.' WARN; return }
 
-    $np = @{ Name = $plan.Name; Alias = $plan.Alias; UserPrincipalName = $plan.UserPrincipalName; SamAccountName = $plan.Sam; PrimarySmtpAddress = $plan.PrimarySmtpAddress
-        RemoteRoutingAddress = $plan.RemoteRouting; OnPremisesOrganizationalUnit = $ouDn; DisplayName = $(if ($plan.DisplayName) { $plan.DisplayName } else { $plan.Name }) }
+    $np = @{ Name = $Plan.Name; Alias = $Plan.Alias; UserPrincipalName = $Plan.UserPrincipalName; SamAccountName = $Plan.Sam; PrimarySmtpAddress = $Plan.PrimarySmtpAddress
+        RemoteRoutingAddress = $Plan.RemoteRouting; OnPremisesOrganizationalUnit = $OuDn; DisplayName = $(if ($Plan.DisplayName) { $Plan.DisplayName } else { $Plan.Name }) }
     if ($attrs.FirstName) { $np.FirstName = $attrs.FirstName }
     if ($attrs.LastName) { $np.LastName = $attrs.LastName }
     if ($typeSwitch) { $np[$typeSwitch] = $true } else { $np.Password = $initialPw; if ($script:ui.CloudMustChangeCheck.IsChecked) { $np.ResetPasswordOnNextLogon = $true } }
     $script:CloudNewObj = $null
-    Invoke-Step "New-RemoteMailbox $(if ($typeSwitch) { "-$typeSwitch " })-Name '$($np.Name)' -Alias $($np.Alias) -UserPrincipalName $($np.UserPrincipalName) -SamAccountName $($np.SamAccountName) -PrimarySmtpAddress $($np.PrimarySmtpAddress) -RemoteRoutingAddress $($np.RemoteRoutingAddress) -OnPremisesOrganizationalUnit '$ouDn'$(if (-not $typeSwitch) { ' -Password <entered, not logged>' })" {
+    Invoke-Step "New-RemoteMailbox $(if ($typeSwitch) { "-$typeSwitch " })-Name '$($np.Name)' -Alias $($np.Alias) -UserPrincipalName $($np.UserPrincipalName) -SamAccountName $($np.SamAccountName) -PrimarySmtpAddress $($np.PrimarySmtpAddress) -RemoteRoutingAddress $($np.RemoteRoutingAddress) -OnPremisesOrganizationalUnit '$OuDn'$(if (-not $typeSwitch) { ' -Password <entered, not logged>' })" {
         $script:CloudNewObj = New-RemoteMailbox @np -ErrorAction Stop
     }
-    $id = if ($script:CloudNewObj) { "$($script:CloudNewObj.DistinguishedName)" } else { "CN=$($plan.Name),$ouDn" }
+    $id = if ($script:CloudNewObj) { "$($script:CloudNewObj.DistinguishedName)" } else { "CN=$($Plan.Name),$OuDn" }
     $dc = if ($script:CloudNewObj -and "$($script:CloudNewObj.OriginatingServer)") { "$($script:CloudNewObj.OriginatingServer)" } else { '' }
-    if (-not (Test-DryRun)) { Write-Log "Rollback (ONLY before the next directory sync): Remove-RemoteMailbox -Identity '$id' -Confirm:`$false   # after the sync this deletes the cloud user and mailbox" CMD }
-    $sp = @{ Identity = $id; ExchangeGuid = [guid]$plan.ExchangeGuid; EmailAddressPolicyEnabled = $false; EmailAddresses = $plan.Addresses }
-    if ($plan.ArchiveGuid) { $sp.ArchiveGuid = [guid]$plan.ArchiveGuid }
-    if ($dc) { $sp.DomainController = $dc }
-    try {
-        Invoke-Step "Set-RemoteMailbox -Identity '$id' -ExchangeGuid $($plan.ExchangeGuid)$(if ($plan.ArchiveGuid) { " -ArchiveGuid $($plan.ArchiveGuid)" }) -EmailAddressPolicyEnabled `$false -EmailAddresses $($plan.Addresses -join ',')" { Set-RemoteMailbox @sp -ErrorAction Stop }
+    $undo = "Remove-RemoteMailbox -Identity '$id' -Confirm:`$false"
+    if (-not (Test-DryRun)) { Write-Log "Rollback (ONLY before the next directory sync): $undo   # after the sync this deletes the cloud user and mailbox" CMD }
+    Set-CloudLinkMailbox -Plan $Plan -Id $id -Dc $dc -Undo $undo
+    Set-CloudLinkProfile -Attrs $attrs -Id $id -Dc $dc -Skip 'FirstName', 'LastName'
+    $guid = if ($script:CloudNewObj) { "$($script:CloudNewObj.Guid)" } else { '' }
+    if ($Want -eq 'Hard') {
+        $anchor = if ($guid) { ConvertTo-SourceAnchor ([guid]$guid) } else { '<Base64 of the new objectGUID>' }
+        Invoke-CloudHardMatchStep -Plan $Plan -Anchor $anchor -GraphFacts $GraphFacts
     }
-    catch { throw "The AD user was created, but setting ExchangeGuid failed: $($_.Exception.Message). Fix this BEFORE the next directory sync, or delete the new user (Remove-RemoteMailbox -Identity '$id'), otherwise Exchange Online may see a second mailbox request." }
-    $up = @{ Identity = $id }
-    foreach ($k in $attrs.Keys) { if ($k -notin 'FirstName', 'LastName') { $up[$k] = $attrs[$k] } }
-    if ($up.Count -gt 1) {
-        if ($dc) { $up.DomainController = $dc }
-        $shown = ($up.Keys | Where-Object { $_ -notin 'Identity', 'DomainController' } | ForEach-Object { "-$_ '$($up[$_])'" }) -join ' '
-        try { Invoke-Step "Set-User -Identity '$id' $shown" { Set-User @up -ErrorAction Stop } }
-        catch { Write-Log "Profile attributes not copied: $($_.Exception.Message) - set them in AD before the sync, or the cloud values are cleared." WARN }
-    }
-    if ($want -eq 'Hard') {
-        $anchor = if ($script:CloudNewObj) { ConvertTo-SourceAnchor ([guid]"$($script:CloudNewObj.Guid)") } else { '<Base64 of the new objectGUID>' }
-        $old = "$($graphFacts.ImmutableId)"
-        Invoke-Step "Graph: PATCH /users/$($graphFacts.Id) onPremisesImmutableId = $anchor" {
-            [void](Invoke-Graph -Method PATCH -Uri "https://graph.microsoft.com/v1.0/users/$($graphFacts.Id)" -Body @{ onPremisesImmutableId = $anchor })
-            $back = Get-EntraUserFacts -UserPrincipalName $plan.UserPrincipalName
-            if ($back.ImmutableId -ne $anchor) { throw "onPremisesImmutableId reads back as '$($back.ImmutableId)', expected $anchor." }
-        }
-        if (-not (Test-DryRun)) { Write-Log "Rollback (before the sync): Graph PATCH /users/$($graphFacts.Id) onPremisesImmutableId = $(if ($old) { "'$old'" } else { 'null' })" CMD }
-    }
-    if ($script:CloudNewObj) { $script:CloudLinked[$plan.PrimarySmtpAddress] = @{ Guid = "$($script:CloudNewObj.Guid)"; Method = $want } }
-    $plan.Status = if (Test-DryRun) { 'Dry run - nothing created' } else { 'Created on-premises - run delta sync, then Verify' }
-    Set-CloudRow $plan
-    Write-Log "$(if (Test-DryRun) { '[DRY RUN] ' })$($plan.UserPrincipalName): on-premises object $(if (Test-DryRun) { 'would be ' })created ($want match). Next: run a delta sync, then Verify." OK
+    $id = Invoke-CloudScopeStep -Step $scopeStep -Dn $id
+    Complete-CloudLink -Plan $Plan -Dn $id -Guid $guid -Want $Want
 }
 
-# Tab 7 "Run delta sync...": Start-ADSyncSyncCycle -PolicyType Delta on the Entra Connect server.
+# Existing AD user that is not synchronized yet: Enable-RemoteMailbox on it.
+function Invoke-CloudLinkExisting {
+    param($Plan, [hashtable]$Ctx, [string]$Want, [string]$OuDn, $GraphFacts)
+    $dn = $Plan.OnPremDn
+    if ($Want -eq 'Hard' -and -not $Plan.Anchor) { throw "The source anchor of $dn is unknown (AD user not read) - hard match is not possible." }
+    $scopeStep = $null
+    if ($Plan.AdFacts) { $scopeStep = Get-CloudScopeStep -ContainerDn (Get-ParentDn $dn) -MemberOf $Plan.AdFacts.MemberOf -TargetOu $OuDn -Ctx $Ctx -Existing }
+    else { Write-Log "Sync scope of $dn not checked (AD user not read)." WARN }
+    $typeSwitch = Get-CloudTypeSwitch $Plan.Type
+    $attrs = Get-CloudProfileAttributes -Upn $Plan.UserPrincipalName -OnPrem $Plan.OnPremUser
+    $msg = "Link the Exchange Online mailbox of $($Plan.UserPrincipalName) to the EXISTING AD user $dn ($Want match)?`n`n" +
+    "On-premises (EMS):`n- Enable-RemoteMailbox $(if ($typeSwitch) { "-$typeSwitch " })'$dn' -Alias $($Plan.Alias) -PrimarySmtpAddress $($Plan.PrimarySmtpAddress) -RemoteRoutingAddress $($Plan.RemoteRouting)`n" +
+    "- Set-RemoteMailbox -ExchangeGuid $($Plan.ExchangeGuid)$(if ($Plan.ArchiveGuid) { " -ArchiveGuid $($Plan.ArchiveGuid)" }) (the cloud mailbox's - nothing new is created in the cloud)`n" +
+    "- Addresses (email address policy off): $($Plan.Addresses -join ', ')`n" +
+    "- Profile values that are EMPTY in AD, copied from the cloud: $(if ($attrs.Count) { $attrs.Keys -join ', ' } else { 'none' })`n" +
+    (Get-CloudScopeText $scopeStep) +
+    (Get-CloudMatchText -Plan $Plan -Want $Want -AnchorText "the AD user's source anchor $($Plan.Anchor)") +
+    "`nAfter the match AD is the source: AD values overwrite the cloud values, and with password hash sync the user's AD password replaces the cloud password.`n`n" +
+    "Rollback: only BEFORE the next sync, Disable-RemoteMailbox on the AD user (logged; the user itself stays).`n`n" +
+    'Then use Sync now and click Verify.'
+    if ($Plan.Warnings.Count) { $msg = "WARNING:`n- $($Plan.Warnings -join "`n- ")`n`n$msg" }
+    if (-not (Confirm-Action $msg "Link $($Plan.UserPrincipalName)")) { Write-Log 'Link cancelled.' WARN; return }
+
+    $ep = @{ Identity = $dn; Alias = $Plan.Alias; PrimarySmtpAddress = $Plan.PrimarySmtpAddress; RemoteRoutingAddress = $Plan.RemoteRouting }
+    if ($typeSwitch) { $ep[$typeSwitch] = $true }
+    $script:CloudNewObj = $null
+    Invoke-Step "Enable-RemoteMailbox $(if ($typeSwitch) { "-$typeSwitch " })-Identity '$dn' -Alias $($Plan.Alias) -PrimarySmtpAddress $($Plan.PrimarySmtpAddress) -RemoteRoutingAddress $($Plan.RemoteRouting)" {
+        $script:CloudNewObj = Enable-RemoteMailbox @ep -ErrorAction Stop
+    }
+    $dc = if ($script:CloudNewObj -and "$($script:CloudNewObj.OriginatingServer)") { "$($script:CloudNewObj.OriginatingServer)" } else { '' }
+    $undo = "Disable-RemoteMailbox -Identity '$dn' -Confirm:`$false"
+    if (-not (Test-DryRun)) { Write-Log "Rollback (ONLY before the next directory sync): $undo" CMD }
+    Set-CloudLinkMailbox -Plan $Plan -Id $dn -Dc $dc -Undo $undo
+    Set-CloudLinkProfile -Attrs $attrs -Id $dn -Dc $dc
+    if ($Want -eq 'Hard') { Invoke-CloudHardMatchStep -Plan $Plan -Anchor $Plan.Anchor -GraphFacts $GraphFacts }
+    $dn = Invoke-CloudScopeStep -Step $scopeStep -Dn $dn
+    Complete-CloudLink -Plan $Plan -Dn $dn -Guid $Plan.OnPremGuid -Want $Want
+}
+
+# AD user already synchronized (the cloud mailbox is IsDirSynced) but never mail-enabled on-premises.
+function Invoke-CloudLinkSynced {
+    param($Plan)
+    $dn = $Plan.OnPremDn
+    $typeSwitch = Get-CloudTypeSwitch $Plan.Type
+    $msg = "Create the on-premises remote mailbox for $($Plan.UserPrincipalName)?`n`nThe AD user $dn is already synchronized to the cloud user, but was never mail-enabled on-premises.`n`n" +
+    "On-premises (EMS):`n- Enable-RemoteMailbox $(if ($typeSwitch) { "-$typeSwitch " })'$dn' -Alias $($Plan.Alias) -PrimarySmtpAddress $($Plan.PrimarySmtpAddress) -RemoteRoutingAddress $($Plan.RemoteRouting)`n" +
+    "- Set-RemoteMailbox -ExchangeGuid $($Plan.ExchangeGuid)$(if ($Plan.ArchiveGuid) { " -ArchiveGuid $($Plan.ArchiveGuid)" }) (the cloud mailbox's)`n" +
+    "- Addresses (email address policy off): $($Plan.Addresses -join ', ')`n`n" +
+    "No matching is needed. The next sync sends these Exchange attributes to the cloud user.`n`n" +
+    'Rollback: only BEFORE the next sync, Disable-RemoteMailbox on the AD user (logged).'
+    if (-not (Confirm-Action $msg "Link $($Plan.UserPrincipalName)")) { Write-Log 'Link cancelled.' WARN; return }
+    $ep = @{ Identity = $dn; Alias = $Plan.Alias; PrimarySmtpAddress = $Plan.PrimarySmtpAddress; RemoteRoutingAddress = $Plan.RemoteRouting }
+    if ($typeSwitch) { $ep[$typeSwitch] = $true }
+    $script:CloudNewObj = $null
+    Invoke-Step "Enable-RemoteMailbox $(if ($typeSwitch) { "-$typeSwitch " })-Identity '$dn' -Alias $($Plan.Alias) -PrimarySmtpAddress $($Plan.PrimarySmtpAddress) -RemoteRoutingAddress $($Plan.RemoteRouting)" {
+        $script:CloudNewObj = Enable-RemoteMailbox @ep -ErrorAction Stop
+    }
+    $dc = if ($script:CloudNewObj -and "$($script:CloudNewObj.OriginatingServer)") { "$($script:CloudNewObj.OriginatingServer)" } else { '' }
+    $undo = "Disable-RemoteMailbox -Identity '$dn' -Confirm:`$false"
+    if (-not (Test-DryRun)) { Write-Log "Rollback (ONLY before the next directory sync): $undo" CMD }
+    Set-CloudLinkMailbox -Plan $Plan -Id $dn -Dc $dc -Undo $undo
+    Complete-CloudLink -Plan $Plan -Dn $dn -Guid $Plan.OnPremGuid -Want 'None'
+}
+
+# Tab 7 "Sync now...": Entra Connect - delta cycle on the sync server; Cloud Sync - provision the selected AD user
+# on demand. On-demand provisioning ignores the scoping filters, so a user outside the scope is refused: the next
+# regular cycle would take it out of scope again (and delete the matched cloud user).
 function Invoke-CloudDeltaSync {
-    $srv = "$($script:ui.SyncServerBox.Text)".Trim()
-    if (-not $srv) { throw 'Enter the Entra Connect Sync server name (or run Start-ADSyncSyncCycle -PolicyType Delta there yourself).' }
-    if (-not (Confirm-Action "Start a delta synchronization on $srv?`n`n  Start-ADSyncSyncCycle -PolicyType Delta`n`nAD changes must have replicated to the domain controller Entra Connect reads; if Verify still shows 'not synced', wait a few minutes and run it again." 'Delta sync')) { return }
-    Invoke-Step "Invoke-Command -ComputerName $srv { Start-ADSyncSyncCycle -PolicyType Delta }" {
-        $r = Invoke-Command -ComputerName $srv -ErrorAction Stop -ScriptBlock { Import-Module ADSync -ErrorAction Stop; Start-ADSyncSyncCycle -PolicyType Delta }
-        Write-Log "Delta sync started on ${srv}: $($r.Result)" OK
+    if ((Get-CloudEngine) -ne 'Cloud') {
+        $srv = "$($script:ui.SyncServerBox.Text)".Trim()
+        if (-not $srv) { throw 'Enter the Entra Connect Sync server name (or run Start-ADSyncSyncCycle -PolicyType Delta there yourself).' }
+        if (-not (Confirm-Action "Start a delta synchronization on $srv?`n`n  Start-ADSyncSyncCycle -PolicyType Delta`n`nAD changes must have replicated to the domain controller Entra Connect reads; if Verify still shows 'not synced', wait a few minutes and run it again." 'Delta sync')) { return }
+        Invoke-Step "Invoke-Command -ComputerName $srv { Start-ADSyncSyncCycle -PolicyType Delta }" {
+            $r = Invoke-Command -ComputerName $srv -ErrorAction Stop -ScriptBlock { Import-Module ADSync -ErrorAction Stop; Start-ADSyncSyncCycle -PolicyType Delta }
+            Write-Log "Delta sync started on ${srv}: $($r.Result)" OK
+        }
+        return
+    }
+    $sel = @(Get-SelectedCloudRows)
+    if ($sel.Count -ne 1) { throw 'Cloud Sync provisions one user on demand: select exactly one mailbox in the list.' }
+    $row = $sel[0]
+    $linked = $script:CloudLinked[$row.PrimarySmtpAddress]
+    $guid = if ($row.OnPremGuid) { $row.OnPremGuid } elseif ($linked) { $linked.Guid } else { '' }
+    if (-not $guid) { throw "No AD user is known for $($row.UserPrincipalName) yet - link it first." }
+    Connect-GraphSession -Scopes @(@(Get-CloudGraphScopes) + 'Synchronization.ReadWrite.All')
+    $ad = Get-AdUserFacts -Guid $guid
+    $configs = @(Get-CloudSyncInfo)
+    $s = Test-ObjectInSyncScope -ContainerDn (Get-ParentDn $ad.Dn) -MemberOf $ad.MemberOf -Ctx @{ Engine = 'Cloud'; CloudSync = $configs }
+    if ($s.InScope -ne $true) { throw "$($ad.Dn) is not in the Cloud Sync scope: $($s.Reason) On-demand provisioning ignores the scope, and the next regular cycle would take the user out again - which deletes the matched cloud user. Bring it into scope first." }
+    $cfg = $s.Config
+    if (-not $cfg.RuleId) { throw "Cloud Sync configuration '$($cfg.Name)' has no user provisioning rule." }
+    if (-not (Confirm-Action "Provision $($ad.Dn) on demand with Cloud Sync configuration '$($cfg.Name)'?`n`nMicrosoft Graph: provisionOnDemand (job $($cfg.JobId)). The provisioning service matches the AD user to the cloud user now instead of at the next cycle (about every 10-20 minutes).`n`nNeeds the Hybrid Identity Administrator role." 'Provision on demand')) { return }
+    Invoke-Step "Graph: POST /servicePrincipals/$($cfg.SpId)/synchronization/jobs/$($cfg.JobId)/provisionOnDemand ($($ad.Dn))" {
+        $body = @{ parameters = @(@{ ruleId = $cfg.RuleId; subjects = @(@{ objectId = $ad.Dn; objectTypeName = 'user' }) }) }
+        $r = Invoke-Graph -Method POST -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$($cfg.SpId)/synchronization/jobs/$($cfg.JobId)/provisionOnDemand" -Body $body
+        $res = $null
+        try { $res = "$($r.key)" | ConvertFrom-Json } catch { }
+        if ($res -and "$($res.result)" -eq 'Failure') { throw "Provisioning on demand failed: $($res.details | ConvertTo-Json -Compress -Depth 6)" }
+        Write-Log "Provisioned on demand: $($ad.Dn) - $(if ($res) { $res.result } else { $r.key })" OK
     }
 }
 
@@ -5059,17 +5469,24 @@ function Invoke-CloudMailboxVerify {
     foreach ($row in $sel) {
         $issues = New-Object System.Collections.Generic.List[string]
         $m = @(Invoke-Exo Get Mailbox @{ Identity = $row.PrimarySmtpAddress })[0]
-        $op = @(Get-RemoteMailbox -Identity $row.UserPrincipalName -ErrorAction SilentlyContinue)[0]
+        $linked = $script:CloudLinked[$row.PrimarySmtpAddress]
+        $op = $null
+        foreach ($idn in @($(if ($linked) { $linked.Dn }), $row.OnPremDn, $row.UserPrincipalName) | Where-Object { $_ }) {
+            $op = @(Get-RemoteMailbox -Identity $idn -ErrorAction SilentlyContinue)[0]
+            if ($op) { break }
+        }
         if (-not $op) { $issues.Add('no on-premises remote mailbox') }
         elseif ("$($op.ExchangeGuid)" -ne "$($m.ExchangeGuid)") { $issues.Add("ExchangeGuid differs (on-premises $($op.ExchangeGuid), cloud $($m.ExchangeGuid))") }
         if (-not $m.IsDirSynced) { $issues.Add('cloud mailbox not synchronized from AD yet') }
         if ("$($m.ExchangeGuid)" -ne $row.ExchangeGuid) { $issues.Add("the cloud mailbox's ExchangeGuid changed ($($row.ExchangeGuid) -> $($m.ExchangeGuid)) - stop and check whether a new mailbox was created") }
         if ($graph -and $op) {
             try {
-                $anchor = ConvertTo-SourceAnchor ([guid]"$($op.Guid)")
-                $dups = @((Invoke-Graph "https://graph.microsoft.com/v1.0/users?`$filter=onPremisesImmutableId eq '$anchor'&`$select=id,userPrincipalName").value)
+                $anchors = @(ConvertTo-SourceAnchor ([guid]"$($op.Guid)"))
+                try { $ad = Get-AdUserFacts -Guid "$($op.Guid)"; if ($ad.ConsistencyGuid) { $anchors += ConvertTo-SourceAnchor ([guid]$ad.ConsistencyGuid) } } catch { }
                 $f = Get-EntraUserFacts -UserPrincipalName $row.UserPrincipalName
-                foreach ($d in $dups) { if ("$($d.id)" -ne $f.Id) { $issues.Add("Entra ID created a SECOND user $($d.userPrincipalName) for the AD user - the match failed (see the Entra Connect export errors); the mailbox is still on $($row.UserPrincipalName)") } }
+                foreach ($a in @($anchors | Select-Object -Unique)) {
+                    foreach ($d in @(Find-EntraUsersByAnchor $a)) { if ("$($d.id)" -ne $f.Id) { $issues.Add("Entra ID created a SECOND user $($d.userPrincipalName) for the AD user - the match failed (see the sync export errors); the mailbox is still on $($row.UserPrincipalName)") } }
+                }
                 if (-not $f.SyncEnabled) { $issues.Add('Entra ID: cloud user not synchronized yet') }
             }
             catch { Write-Log "Entra ID check for $($row.UserPrincipalName) failed: $($_.Exception.Message)" WARN }
@@ -5947,17 +6364,22 @@ function Invoke-UnattendedRenewal {
       <TabItem Header="7. Cloud mailboxes">
         <DockPanel Margin="8">
           <StackPanel DockPanel.Dock="Top">
-            <TextBlock TextWrapping="Wrap" Text="Mailboxes created in Exchange Online instead of through hybrid have no on-premises object: on-premises senders get RecipientNotFound and you cannot manage them on-premises. For one user at a time the tool creates the on-premises object (New-RemoteMailbox, same name, alias and UPN), sets the cloud mailbox's ExchangeGuid and lets Entra Connect match the new AD user to the cloud user - soft match by primary SMTP address, or hard match by setting the cloud user's onPremisesImmutableId first. Find and Verify are read-only."/>
+            <TextBlock TextWrapping="Wrap" Text="Exchange Online mailboxes without an on-premises remote mailbox: on-premises senders get RecipientNotFound and you cannot manage them on-premises. For one user at a time the tool gives the mailbox its on-premises object with the cloud mailbox's ExchangeGuid - a new AD user (New-RemoteMailbox), an existing AD user that isn't synchronized yet (Enable-RemoteMailbox), or a synchronized AD user that was never mail-enabled - and lets directory sync link it to the cloud user: soft match by primary SMTP address, or hard match by setting the cloud user's onPremisesImmutableId first. Find and Verify are read-only."/>
             <Grid Margin="0,8,0,0">
               <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="240"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-              <Grid.RowDefinitions><RowDefinition/><RowDefinition/></Grid.RowDefinitions>
-              <TextBlock Text="Entra Connect Sync server:" VerticalAlignment="Center" Margin="0,0,6,4"/>
-              <TextBox x:Name="SyncServerBox" Grid.Column="1" Margin="0,0,12,4" ToolTip="Optional. Read through PowerShell remoting: sync scope, source anchor, staging mode; used for the delta sync."/>
-              <TextBlock Grid.Column="2" Text="OU for new AD users:" VerticalAlignment="Center" Margin="0,0,6,4"/>
-              <TextBox x:Name="CloudOuBox" Grid.Column="3" Margin="0,0,0,4" ToolTip="Must be synchronized by Entra Connect, e.g. contoso.com/Staff or OU=Staff,DC=contoso,DC=com"/>
-              <TextBlock Grid.Row="1" Text="Initial AD password:" VerticalAlignment="Center" Margin="0,0,6,0"/>
-              <PasswordBox x:Name="CloudPasswordBox" Grid.Row="1" Grid.Column="1" Margin="0,0,12,0" ToolTip="User mailboxes only. Never logged. With password hash sync it replaces the user's cloud password at the next sync."/>
-              <CheckBox x:Name="CloudMustChangeCheck" Grid.Row="1" Grid.Column="2" Grid.ColumnSpan="2" Content="User must change the password at next logon (on-premises)" VerticalAlignment="Center"/>
+              <Grid.RowDefinitions><RowDefinition/><RowDefinition/><RowDefinition/></Grid.RowDefinitions>
+              <TextBlock Text="Sync engine:" VerticalAlignment="Center" Margin="0,0,6,4"/>
+              <ComboBox x:Name="CloudEngineCombo" Grid.Column="1" SelectedIndex="0" Margin="0,0,12,4" ToolTip="Entra Connect Sync: the sync server is read over PowerShell remoting. Entra Cloud Sync: the configuration is read with Microsoft Graph.">
+                <ComboBoxItem Content="Entra Connect Sync"/>
+                <ComboBoxItem Content="Entra Cloud Sync"/>
+              </ComboBox>
+              <TextBlock Grid.Column="2" Text="Entra Connect Sync server:" VerticalAlignment="Center" Margin="0,0,6,4"/>
+              <TextBox x:Name="SyncServerBox" Grid.Column="3" Margin="0,0,0,4" ToolTip="Entra Connect Sync only. Optional. Read through PowerShell remoting: sync scope, source anchor, staging mode; used for the delta sync."/>
+              <TextBlock Grid.Row="1" Text="OU for AD users:" VerticalAlignment="Center" Margin="0,0,6,4"/>
+              <TextBox x:Name="CloudOuBox" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="3" Margin="0,0,0,4" ToolTip="New AD users are created here. An existing AD user outside the sync scope is moved here (optional). Must be synchronized, e.g. contoso.com/Staff or OU=Staff,DC=contoso,DC=com"/>
+              <TextBlock Grid.Row="2" Text="Initial AD password:" VerticalAlignment="Center" Margin="0,0,6,0"/>
+              <PasswordBox x:Name="CloudPasswordBox" Grid.Row="2" Grid.Column="1" Margin="0,0,12,0" ToolTip="New AD users with a user mailbox only. Never logged. With password hash sync it replaces the user's cloud password at the next sync."/>
+              <CheckBox x:Name="CloudMustChangeCheck" Grid.Row="2" Grid.Column="2" Grid.ColumnSpan="2" Content="User must change the password at next logon (on-premises)" VerticalAlignment="Center"/>
             </Grid>
             <WrapPanel Margin="0,8,0,0">
               <CheckBox x:Name="CloudGraphCheck" Content="Check Entra ID with Microsoft Graph (admin roles, matching blocks)" IsChecked="True" VerticalAlignment="Center" Margin="0,0,16,6"/>
@@ -5966,9 +6388,9 @@ function Invoke-UnattendedRenewal {
               <RadioButton x:Name="CloudHardRadio" Content="Hard (set onPremisesImmutableId)" GroupName="CloudMatch" VerticalAlignment="Center" Margin="0,0,0,6"/>
             </WrapPanel>
             <WrapPanel Margin="0,2,0,6">
-              <Button x:Name="CloudFindButton" Content="Find cloud mailboxes" Margin="0,0,8,0"/>
-              <Button x:Name="CloudLinkButton" Content="Create on-premises object for selected..." Margin="0,0,8,0"/>
-              <Button x:Name="CloudSyncButton" Content="Run delta sync..." Margin="0,0,8,0"/>
+              <Button x:Name="CloudFindButton" Content="Find mailboxes" Margin="0,0,8,0"/>
+              <Button x:Name="CloudLinkButton" Content="Link selected..." Margin="0,0,8,0"/>
+              <Button x:Name="CloudSyncButton" Content="Sync now..." Margin="0,0,8,0"/>
               <Button x:Name="CloudVerifyButton" Content="Verify selected"/>
             </WrapPanel>
           </StackPanel>
@@ -6080,9 +6502,10 @@ function Register-UiEvents {
     if (@($ts.ReportEndpoints).Count) { $ui.ReportEndpointsBox.Text = (@($ts.ReportEndpoints) -join ', ') }
     if ($ts.ReportWarnDays) { $ui.ReportWarnDaysBox.Text = "$($ts.ReportWarnDays)" }
     $ui.UpdateAtStartCheck.Add_Click({ $s = Get-ToolSettings; $s.CheckUpdates = [bool]$script:ui.UpdateAtStartCheck.IsChecked; Save-ToolSettings $s; Write-Log "Update check at start: $(if ($s.CheckUpdates) { 'on' } else { 'off' })." })
-    $ui.CloudFindButton.Add_Click({ Invoke-UiAction 'Find cloud mailboxes' { Find-CloudOnlyMailboxes } })
+    $ui.CloudFindButton.Add_Click({ Invoke-UiAction 'Find mailboxes' { Find-CloudOnlyMailboxes } })
     $ui.CloudLinkButton.Add_Click({ Invoke-UiAction 'Link cloud mailbox' { Invoke-CloudMailboxLink } })
-    $ui.CloudSyncButton.Add_Click({ Invoke-UiAction 'Delta sync' { Invoke-CloudDeltaSync } })
+    $ui.CloudSyncButton.Add_Click({ Invoke-UiAction 'Sync now' { Invoke-CloudDeltaSync } })
+    $ui.CloudEngineCombo.Add_SelectionChanged({ $script:ui.SyncServerBox.IsEnabled = ([int]$script:ui.CloudEngineCombo.SelectedIndex -eq 0) })
     $ui.CloudVerifyButton.Add_Click({ Invoke-UiAction 'Verify cloud mailboxes' { Invoke-CloudMailboxVerify } })
     $ui.ExoCheckButton.Add_Click({ Invoke-UiAction 'Exchange Online connectors' { [void](Get-ExoConnectorPlanLive) } })
     $ui.ExoUpdateButton.Add_Click({ Invoke-UiAction 'Step D' { Invoke-UpdateExoConnectors } })
