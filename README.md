@@ -102,7 +102,7 @@ It covers the whole process: inventory, validation, import, enable, SMTP connect
 > - tab 3: Steps A to D, *Roll back*;
 > - tab 4: *Rolling restart*;
 > - tab 5: removal;
-> - tab 6: the buttons ending in `...` (*Fix URLs*, *Roll ASA*, *Publish/Remove TLSA*, *Enable Graph API flow*, the report task);
+> - tab 6: the buttons ending in `...` (*Fix URLs*, *Fix TLS settings*, *Roll ASA*, *Publish/Remove TLSA*, *Enable Graph API flow*, the report task);
 > - tab 7: *Link selected...* and *Sync now...*.
 
 | Tab | What happens | Changes anything? |
@@ -472,10 +472,20 @@ Outlook Anywhere keeps its `*ClientsRequireSsl` and authentication settings.
 | TLS 1.2 (Schannel, server and client) | Disabled: **FAIL** |
 | TLS 1.0 / 1.1 | Not disabled. Shown as INFO, with Microsoft's advice to disable them once clients are ready. |
 | .NET 4 `SystemDefaultTlsVersions` and `SchUseStrongCrypto` (64- and 32-bit) | Not `1`: **FAIL** |
-| Any of these values | Different between servers: **WARN**, because servers behind one load balancer should match |
+| Any of these registry values | Different between servers: **WARN**, because servers behind one load balancer should match (only the registry values are compared, not PowerShell remoting fields such as `PSComputerName`) |
 | Extended Protection (`applicationHost.config`, token checking per virtual directory) | On some servers and off on others: **WARN** |
 | Outlook Anywhere `SSLOffloading` with Extended Protection on | **FAIL**, because Outlook can't connect |
 | Load balancer endpoints (from the report and tab 4) with Extended Protection on | Serve a different certificate than Exchange: **FAIL** |
+
+**Fix TLS settings...** sets only the values the check reports as **FAIL**, on the selected servers, using the values in Microsoft's [Exchange Server TLS configuration best practices](https://learn.microsoft.com/en-us/exchange/plan-and-deploy/post-installation-tasks/security-best-practices/exchange-tls-configuration):
+- TLS 1.2 disabled: `Enabled` = 1 and `DisabledByDefault` = 0 under `SCHANNEL\Protocols\TLS 1.2\Server` or `\Client`;
+- .NET Framework 4.x (64- and 32-bit): `SystemDefaultTlsVersions` = 1 and `SchUseStrongCrypto` = 1.
+
+It shows each change with the old value, asks first and follows Dry run. Each server is read again after writing; a value that is still wrong (for example, a GPO puts it back) is reported as an error. The old values are saved as `logs\Rollback-TLS_<time>.ps1`. A value that was not set before is removed again.
+
+> [!IMPORTANT]
+> - The values take effect only after a **restart**. Restart one server at a time, taken out of the load balancer first. The tool doesn't restart anything.
+> - **TLS 1.0 and 1.1 are never changed.** Disabling them can break old clients, printers and partner systems; plan that with Microsoft's guide.
 
 **Run Health Checker...** downloads Microsoft's [HealthChecker.ps1](https://microsoft.github.io/CSS-Exchange/Diagnostics/HealthChecker/) and runs it only if its Microsoft signature is valid. It runs in a new Exchange Management Shell window for the selected servers and opens its HTML report from `logs\HealthChecker_<timestamp>`.
 
@@ -721,6 +731,7 @@ The full notes are on the [releases page](https://github.com/LoneRiderOH/exchang
 
 | Version | Changes |
 |---|---|
+| **1.2.1** | Server security check: no more false *differs between servers* warnings for `PSComputerName` and `RunspaceId` (PowerShell remoting fields). New **Fix TLS settings...** on tab 6: sets the failing TLS 1.2 and .NET values (asks first, Dry run, rollback script, needs a restart). |
 | **1.2.0** | Tab 7 also links **existing AD users** (`Enable-RemoteMailbox`, optional move into scope) and **synced users never mail-enabled on-premises**, and supports **Entra Cloud Sync** (scope read with Graph, provision on demand). Verify now URL-encodes the anchor when it searches for a duplicate user. Buttons renamed: *Find mailboxes*, *Link selected...*, *Sync now...*. |
 | **1.1.1** | HAProxy install script: a backup made in the same second no longer overwrites the earlier one. Release pipeline: reading the tag message no longer fails on git's progress output. |
 | **1.1.0** | New [tab 7 "Cloud mailboxes"](#cloud-mailboxes-without-an-on-premises-object-tab-7): links Exchange Online mailboxes created in the cloud to a new on-premises remote mailbox (soft or hard match), with delta sync and verification. |

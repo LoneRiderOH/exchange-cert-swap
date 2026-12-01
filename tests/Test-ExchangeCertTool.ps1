@@ -1095,15 +1095,47 @@ $script:ui.UrlNameBox.Text = ''; $script:ui.UrlAutodiscoverBox.Text = ''; $scrip
 $goodTls = [ordered]@{}
 foreach ($pr2 in 'TLS 1.0', 'TLS 1.1', 'TLS 1.2', 'TLS 1.3') { foreach ($sd in 'Server', 'Client') { $goodTls["$pr2 $sd Enabled"] = $(if ($pr2 -eq 'TLS 1.2') { 1 } elseif ($pr2 -eq 'TLS 1.3') { $null } else { 0 }); $goodTls["$pr2 $sd DisabledByDefault"] = $(if ($pr2 -in 'TLS 1.0', 'TLS 1.1') { 1 } else { $null }) } }
 foreach ($k in 'v4.0.30319', 'WOW6432Node\v4.0.30319', 'v2.0.50727', 'WOW6432Node\v2.0.50727') { foreach ($v in 'SystemDefaultTlsVersions', 'SchUseStrongCrypto') { $goodTls[".NET $k $v"] = 1 } }
-$global:Tls = @{ EX01 = [pscustomobject]$goodTls; EX02 = [pscustomobject]$goodTls }
+# Like real remoting results: PSComputerName and RunspaceId differ per server and must not be reported.
+function New-RemoteTls($Values, $Computer) { $o = [ordered]@{}; foreach ($kv in $Values.GetEnumerator()) { $o[$kv.Key] = $kv.Value }; $o.PSComputerName = $Computer; $o.RunspaceId = [guid]::NewGuid(); [pscustomobject]$o }
+$global:Tls = @{ EX01 = (New-RemoteTls $goodTls 'ex01.contoso.local'); EX02 = (New-RemoteTls $goodTls 'ex02.contoso.local') }
 function Get-ServerTlsSettings { param($Server) $global:Tls[$Server] }
 $rows = Get-TlsReport -Servers @('EX01', 'EX02')
-Assert-That 'TLS: correctly configured servers -> no FAIL/WARN' (@($rows | Where-Object { $_.Status -in 'FAIL', 'WARN' }).Count -eq 0 -and @($rows | Where-Object { $_.Check -eq 'TLS 1.0 Server' -and $_.Status -eq 'OK' }).Count -eq 2)
+Assert-That 'TLS: correctly configured servers -> no FAIL/WARN; remoting properties (PSComputerName, RunspaceId) not compared' (-not @($rows | Where-Object { $_.Check -match 'PSComputerName|RunspaceId' }) -and @($rows | Where-Object { $_.Status -in 'FAIL', 'WARN' }).Count -eq 0 -and @($rows | Where-Object { $_.Check -eq 'TLS 1.0 Server' -and $_.Status -eq 'OK' }).Count -eq 2)
 $bad = [ordered]@{}; foreach ($kv in $goodTls.GetEnumerator()) { $bad[$kv.Key] = $kv.Value }
 $bad['.NET WOW6432Node\v4.0.30319 SchUseStrongCrypto'] = $null; $bad['TLS 1.2 Client Enabled'] = 0
 $global:Tls.EX02 = [pscustomobject]$bad
 $rows = Get-TlsReport -Servers @('EX01', 'EX02')
 Assert-That 'TLS: TLS 1.2 client disabled and missing 32-bit SchUseStrongCrypto -> FAIL; difference between servers -> WARN' (@($rows | Where-Object { $_.Server -eq 'EX02' -and $_.Check -eq 'TLS 1.2 Client' -and $_.Status -eq 'FAIL' }).Count -eq 1 -and @($rows | Where-Object { $_.Server -eq 'EX02' -and $_.Check -eq '.NET WOW6432Node\v4.0.30319 SchUseStrongCrypto' -and $_.Status -eq 'FAIL' }).Count -eq 1 -and @($rows | Where-Object { $_.Server -eq '(all)' -and $_.Check -eq 'TLS 1.2 Client Enabled' -and $_.Detail -match 'EX01=1, EX02=0' }).Count -eq 1)
+
+# Fix TLS settings
+Assert-That 'TLS fix plan: correct server -> nothing to change' (@(Get-TlsFixPlan $global:Tls.EX01).Count -eq 0)
+$fp = @(Get-TlsFixPlan $global:Tls.EX02)
+Assert-That 'TLS fix plan: only the failing values - TLS 1.2 Client Enabled 0 -> 1 and DisabledByDefault explicitly 0 (as Microsoft''s commands), 32-bit SchUseStrongCrypto not set -> 1; TLS 1.0/1.1 never' ($fp.Count -eq 3 -and @($fp | Where-Object { $_.Key -eq 'TLS 1.2 Client DisabledByDefault' -and $_.New -eq 0 }).Count -eq 1 -and @($fp | Where-Object { $_.Key -eq 'TLS 1.2 Client Enabled' -and $_.Old -eq 0 -and $_.New -eq 1 -and $_.Path -like '*SCHANNEL\Protocols\TLS 1.2\Client' }).Count -eq 1 -and @($fp | Where-Object { $_.Key -eq '.NET WOW6432Node\v4.0.30319 SchUseStrongCrypto' -and $null -eq $_.Old -and $_.Path -eq 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\.NETFramework\v4.0.30319' }).Count -eq 1 -and -not @($fp | Where-Object { $_.Key -match 'TLS 1\.[01]' }))
+$dbdOn = [ordered]@{}; foreach ($kv in $goodTls.GetEnumerator()) { $dbdOn[$kv.Key] = $kv.Value }; $dbdOn['TLS 1.2 Server DisabledByDefault'] = 1; $dbdOn['TLS 1.0 Server Enabled'] = 1
+$fp2 = @(Get-TlsFixPlan ([pscustomobject]$dbdOn))
+Assert-That 'TLS fix plan: TLS 1.2 DisabledByDefault 1 -> 0 (Enabled already 1 is kept); TLS 1.0 enabled is left alone' ($fp2.Count -eq 1 -and $fp2[0].Key -eq 'TLS 1.2 Server DisabledByDefault' -and $fp2[0].New -eq 0)
+$global:TlsWrites = @()
+function Set-ServerTlsValues { param($Server, $Changes) $global:TlsWrites += $Server; $o = [ordered]@{}; foreach ($pp in $global:Tls[$Server].PSObject.Properties) { $o[$pp.Name] = $pp.Value }; foreach ($c in $Changes) { $o[$c.Key] = $c.New }; $global:Tls[$Server] = [pscustomobject]$o }
+$global:Shown = $null; $script:ui.DryRunCheck.IsChecked = $true; $mark = (& $logText).Length
+Invoke-TlsFix
+Assert-That 'Fix TLS (dry run): plan logged, nothing written' ($TlsWrites.Count -eq 0 -and (& $logText).Substring($mark) -match '\[DRY RUN\] EX02: .*TLS 1\.2\\Client\\Enabled = 1')
+$script:ui.DryRunCheck.IsChecked = $false; $mark = (& $logText).Length
+Invoke-TlsFix
+$log = (& $logText).Substring($mark)
+$rbf = @(Get-ChildItem -LiteralPath (Split-Path $script:LogFile) -Filter 'Rollback-TLS_*.ps1' | Sort-Object LastWriteTime)[-1]
+$rbt = Get-Content -LiteralPath $rbf.FullName -Raw
+Assert-That 'Fix TLS (live): only EX02 written and re-checked, restart asked for, rollback script restores 0 and removes the value that was not set' ($TlsWrites -join ',' -eq 'EX02' -and @(Get-TlsFixPlan $global:Tls.EX02).Count -eq 0 -and $Shown.Message -match 'RESTART EX02' -and $rbt -match "Name 'Enabled' -Value 0" -and $rbt -match "Remove-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\\.NETFramework\\v4\.0\.30319' -Name 'SchUseStrongCrypto'" -and $log -match 'Rollback script')
+$TlsWrites = @()
+Invoke-TlsFix
+Assert-That 'Fix TLS: everything correct -> nothing written, says so' ($TlsWrites.Count -eq 0 -and $Shown.Message -match 'nothing to fix')
+$global:Tls.EX02 = [pscustomobject]$bad
+function Set-ServerTlsValues { param($Server, $Changes) $global:TlsWrites += $Server }
+$TlsWrites = @(); $mark = (& $logText).Length
+Invoke-TlsFix
+Assert-That 'Fix TLS: value still wrong after writing (e.g. a GPO puts it back) -> error, no rollback line for it' ((& $logText).Substring($mark) -match 'EX02: after writing, still wrong: TLS 1\.2 Client Enabled' -and $Shown.Message -match '1 failed')
+Remove-Item function:Set-ServerTlsValues
+$script:ui.DryRunCheck.IsChecked = $true
+$global:Tls.EX02 = [pscustomobject]$bad
 
 $global:Ep = @{ EX01 = @([pscustomobject]@{ Path = 'Default Web Site/EWS'; TokenChecking = 'Allow' }, [pscustomobject]@{ Path = 'Exchange Back End/EWS'; TokenChecking = 'Require' })
                 EX02 = @([pscustomobject]@{ Path = 'Default Web Site/EWS'; TokenChecking = 'Allow' }) }
@@ -1116,7 +1148,7 @@ $rows = Get-EpReport -Servers @('EX01', 'EX02') -Endpoints @()
 Assert-That 'Extended Protection: on for EX01, off for EX02 -> WARN' (@($rows | Where-Object { $_.Server -eq '(all)' -and $_.Status -eq 'WARN' -and $_.Detail -match 'ON on EX01, OFF on EX02' }).Count -eq 1)
 $global:Shown = $null; $script:ui.ExtraEndpointsBox.Text = ''; $script:ui.ReportEndpointsBox.Text = ''
 Invoke-SecurityCheck
-Assert-That 'Server security check: summary shown with the problems' ($global:Shown.Title -eq 'Server security check' -and $global:Shown.Icon -eq 'Warning' -and $global:Shown.Message -match 'TLS 1\.2 Client')
+Assert-That 'Server security check: summary shown with the problems and points to Fix TLS settings' ($global:Shown.Title -eq 'Server security check' -and $global:Shown.Icon -eq 'Warning' -and $global:Shown.Message -match 'TLS 1\.2 Client' -and $global:Shown.Message -match 'Fix TLS settings\.\.\.')
 
 $global:Asa = @{ EX01 = 'Latest: 11/1/2026 10:00:00 AM, CONTOSO\EXASA$'; EX02 = '' }
 function global:Get-ClientAccessService { [CmdletBinding()] param($Identity, [switch]$IncludeAlternateServiceAccountCredentialStatus) [pscustomobject]@{ AutoDiscoverServiceInternalUri = 'https://autodiscover.contoso.com/Autodiscover/Autodiscover.xml'; AlternateServiceAccountConfiguration = $global:Asa["$Identity"] } }

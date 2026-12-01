@@ -143,7 +143,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not $LogDirectory) { $LogDirectory = Join-Path $PSScriptRoot 'logs' }
 $script:ToolPath = $PSCommandPath   # the scheduled renewal task runs this file
-$script:ToolVersion = '1.2.0'       # must match the GitHub release tag (vX.Y.Z); the updater checks it
+$script:ToolVersion = '1.2.1'       # must match the GitHub release tag (vX.Y.Z); the updater checks it
 $script:UpdateRepo = 'LoneRiderOH/exchange-cert-swap'
 
 if ($PSVersionTable.PSEdition -eq 'Core') {
@@ -4182,7 +4182,7 @@ function Get-ServerTlsSettings {
             foreach ($v in 'SystemDefaultTlsVersions', 'SchUseStrongCrypto') { $r[".NET $($k -replace 'Microsoft\\.NETFramework\\', '') $v"] = if ($i -and $null -ne $i.$v) { [int64]$i.$v } else { $null } }
         }
         [pscustomobject]$r
-    }
+    } | Select-Object -Property * -ExcludeProperty PSComputerName, RunspaceId, PSShowComputerName, PSSourceJobInstanceId
 }
 
 # Effective state of a protocol side: $true/$false; $null keys = Windows default (TLS 1.2 on, 1.0/1.1 on before Windows Server 2025).
@@ -4220,7 +4220,8 @@ function Get-TlsReport {
     }
     if ($data.Count -gt 1) {
         $first = @($data.Keys)[0]
-        foreach ($pp in $data[$first].PSObject.Properties) {
+        # Only the registry values: remoting adds PSComputerName/RunspaceId, which always differ.
+        foreach ($pp in @($data[$first].PSObject.Properties | Where-Object { $_.Name -match '^(TLS |\.NET )' })) {
             $vals = @($data.Keys | ForEach-Object { "$($data[$_].($pp.Name))" })
             if (@($vals | Select-Object -Unique).Count -gt 1) {
                 $rows.Add([pscustomobject]@{ Server = '(all)'; Status = 'WARN'; Check = $pp.Name; Detail = 'differs between servers: ' + ((@($data.Keys) | ForEach-Object { "$_=$(if ("$($data[$_].($pp.Name))") { $data[$_].($pp.Name) } else { 'not set' })" }) -join ', ') + '. Different TLS settings behind one load balancer cause intermittent failures.' })
@@ -4228,6 +4229,98 @@ function Get-TlsReport {
         }
     }
     , $rows.ToArray()
+}
+
+# What "Fix TLS settings" would change on one server: only the values the check reports as FAIL, set to the values in
+# Microsoft's "Exchange Server TLS configuration best practices" - TLS 1.2 enabled for Server and Client, and .NET
+# Framework 4.x (64- and 32-bit) SystemDefaultTlsVersions = 1 and SchUseStrongCrypto = 1. TLS 1.0/1.1 are never
+# changed: disabling them can break clients, printers and partner systems and needs its own planning.
+$script:TlsProtocolPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols'
+function Get-TlsFixPlan {
+    param($Settings)
+    $plan = New-Object System.Collections.Generic.List[object]
+    foreach ($side in 'Server', 'Client') {
+        if ((Get-TlsProtocolState $Settings 'TLS 1.2' $side) -ne 'off') { continue }
+        $path = "$($script:TlsProtocolPath)\TLS 1.2\$side"
+        $en = $Settings."TLS 1.2 $side Enabled"; $dbd = $Settings."TLS 1.2 $side DisabledByDefault"
+        if ($en -ne 1) { $plan.Add([pscustomobject]@{ Key = "TLS 1.2 $side Enabled"; Path = $path; Name = 'Enabled'; Old = $en; New = 1 }) }
+        if ($dbd -ne 0) { $plan.Add([pscustomobject]@{ Key = "TLS 1.2 $side DisabledByDefault"; Path = $path; Name = 'DisabledByDefault'; Old = $dbd; New = 0 }) }
+    }
+    foreach ($k in @(@{ Label = 'v4.0.30319'; Path = 'HKLM:\SOFTWARE\Microsoft\.NETFramework\v4.0.30319' }, @{ Label = 'WOW6432Node\v4.0.30319'; Path = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\.NETFramework\v4.0.30319' })) {
+        foreach ($v in 'SystemDefaultTlsVersions', 'SchUseStrongCrypto') {
+            $cur = $Settings.".NET $($k.Label) $v"
+            if ($cur -ne 1) { $plan.Add([pscustomobject]@{ Key = ".NET $($k.Label) $v"; Path = $k.Path; Name = $v; Old = $cur; New = 1 }) }
+        }
+    }
+    $plan.ToArray()   # callers wrap it in @()
+}
+
+# Writes the planned values (DWORD) on one server; creates missing keys.
+function Set-ServerTlsValues {
+    param([Parameter(Mandatory)][string]$Server, [Parameter(Mandatory)][object[]]$Changes)
+    $list = @($Changes | ForEach-Object { @{ Path = $_.Path; Name = $_.Name; Value = [int]$_.New } })
+    Invoke-Command -ComputerName (Get-ServerFqdn $Server) -ErrorAction Stop -ArgumentList (, $list) -ScriptBlock {
+        param($items)
+        foreach ($c in $items) {
+            if (-not (Test-Path -LiteralPath $c.Path)) { New-Item -Path $c.Path -Force -ErrorAction Stop | Out-Null }
+            New-ItemProperty -LiteralPath $c.Path -Name $c.Name -Value $c.Value -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+        }
+    }
+}
+
+function Get-TlsRollbackLine {
+    param([string]$Server, $Change)
+    $op = if ($null -eq $Change.Old) { "Remove-ItemProperty -LiteralPath '$($Change.Path)' -Name '$($Change.Name)' -ErrorAction SilentlyContinue" }
+    else { "New-ItemProperty -LiteralPath '$($Change.Path)' -Name '$($Change.Name)' -Value $($Change.Old) -PropertyType DWord -Force | Out-Null" }
+    "Invoke-Command -ComputerName '$(Get-ServerFqdn $Server)' -ScriptBlock { $op }"
+}
+
+# Tab 6 "Fix TLS settings...": per selected server, only the failing required values. Takes effect after a restart.
+function Invoke-TlsFix {
+    Assert-Exchange
+    $servers = @(Get-SelectedServers)
+    if (-not $servers) { throw 'Select at least one server on tab 1.' }
+    Write-Log "Reading TLS settings on $($servers -join ', ')..."
+    $plans = [ordered]@{}; $unread = @()
+    foreach ($s in $servers) {
+        try { $fp = @(Get-TlsFixPlan (Get-ServerTlsSettings -Server $s)); if ($fp.Count) { $plans[$s] = $fp } }
+        catch { $unread += $s; Write-Log "${s}: could not read the registry (PowerShell remoting): $($_.Exception.Message)" WARN }
+    }
+    $note = "TLS 1.0 and TLS 1.1 are not changed. Disabling them can break old clients, printers and partner systems; follow Microsoft's 'Exchange Server TLS configuration best practices' for that."
+    if (-not $plans.Count) {
+        $m = if ($unread) { "Could not read $($unread -join ', '). Nothing to fix on the other servers." } else { 'TLS 1.2 and the .NET settings are already correct on all selected servers - nothing to fix.' }
+        Write-Log $m $(if ($unread) { 'WARN' } else { 'OK' }); Show-InfoBox "$m`n`n$note" 'Fix TLS settings'; return
+    }
+    $lines = foreach ($s in $plans.Keys) { "${s}:"; foreach ($c in $plans[$s]) { "  $($c.Key): $(if ($null -eq $c.Old) { 'not set' } else { $c.Old }) -> $($c.New)" } }
+    $msg = "Set the TLS values Exchange needs (Microsoft's Exchange TLS best practices)?`n`n$($lines -join "`n")`n`n" +
+    "The values take effect only after the server is RESTARTED. Restart one server at a time (take it out of the load balancer first) - the tool does not restart anything.`n`n$note`n`nA rollback script with the old values is saved in the logs folder."
+    if ($unread) { $msg = "Not readable (skipped): $($unread -join ', ')`n`n$msg" }
+    if (Test-DryRun) { $msg += "`n`n(DRY RUN - nothing will be changed)" }
+    if (-not (Confirm-Action $msg 'Fix TLS settings')) { Write-Log 'Cancelled.' WARN; return }
+    $rb = New-Object System.Collections.Generic.List[string]
+    $rb.Add("# Rollback of 'Fix TLS settings' ($(Get-Date -Format s)). Run as administrator; restart each server afterwards.")
+    $done = @(); $fail = 0
+    foreach ($s in $plans.Keys) {
+        $ch = $plans[$s]
+        try {
+            Invoke-Step "${s}: $(($ch | ForEach-Object { "$($_.Path)\$($_.Name) = $($_.New)" }) -join '; ')" {
+                Set-ServerTlsValues -Server $s -Changes $ch
+                $left = @(Get-TlsFixPlan (Get-ServerTlsSettings -Server $s))
+                if ($left.Count) { throw "after writing, still wrong: $(($left | ForEach-Object Key) -join ', ')" }
+            }
+            foreach ($c in $ch) { $rb.Add((Get-TlsRollbackLine -Server $s -Change $c)) }
+            $done += $s
+        }
+        catch { $fail++; Write-Log "${s}: $($_.Exception.Message)" ERROR }
+    }
+    if (Test-DryRun) { return }
+    if ($rb.Count -gt 1) {
+        $rbFile = Join-Path (Split-Path $script:LogFile) ('Rollback-TLS_{0:yyyyMMdd_HHmmss}.ps1' -f (Get-Date))
+        Set-Content -LiteralPath $rbFile -Value $rb -Encoding UTF8; Write-Log "Rollback script: $rbFile" CMD
+    }
+    $m = "Fix TLS settings: $($done.Count) server(s) changed$(if ($fail) { ", $fail failed (see the log)" })." + $(if ($done) { " RESTART $($done -join ', ') one at a time, then run the check again." } else { '' })
+    Write-Log $m $(if ($fail) { 'WARN' } else { 'OK' })
+    Show-InfoBox $m 'Fix TLS settings' $(if ($fail) { 'Warning' } else { 'Information' })
 }
 
 # Extended Protection (token checking) from applicationHost.config, Outlook Anywhere SSL offloading.
@@ -4301,7 +4394,9 @@ function Invoke-SecurityCheck {
     $b2 = @(Write-CheckRows -Rows $ep -Title 'Extended Protection')
     $bad = @($b1) + @($b2)
     $txt = if ($bad) { (($bad | Select-Object -First 15 | ForEach-Object { "$($_.Status) $($_.Server) $($_.Check): $($_.Detail)" }) -join "`n`n") } else { 'TLS settings and Extended Protection look fine on all selected servers.' }
-    Show-InfoBox "$txt`n`nAll results are in the log. Nothing was changed. For a full review, use ""Run Health Checker""." 'Server security check' $(if ($bad) { 'Warning' } else { 'Information' })
+    $fixable = @($b1 | Where-Object { $_.Status -eq 'FAIL' -and $_.Check -match '^(TLS 1\.2 |\.NET )' })
+    $hint = if ($fixable) { "`n`n""Fix TLS settings..."" can set the failing TLS 1.2 and .NET values (asks first, then needs a restart)." } else { '' }
+    Show-InfoBox "$txt$hint`n`nAll results are in the log. Nothing was changed. For a full review, use ""Run Health Checker""." 'Server security check' $(if ($bad) { 'Warning' } else { 'Information' })
 }
 
 function Start-HealthChecker {
@@ -6311,6 +6406,7 @@ function Invoke-UnattendedRenewal {
                 <TextBlock TextWrapping="Wrap" Text="TLS 1.0/1.1/1.2 and the .NET strong-crypto settings on each selected server, compared across servers; Extended Protection, SSL offloading and whether load balancers (extra endpoints above and on tab 4) serve the Exchange certificate."/>
                 <WrapPanel Margin="0,6,0,0">
                   <Button x:Name="SecurityCheckButton" Content="Check TLS and Extended Protection" Margin="0,0,8,0"/>
+                  <Button x:Name="TlsFixButton" Content="Fix TLS settings..." Margin="0,0,8,0" ToolTip="Sets only the failing required values on the selected servers: TLS 1.2 enabled, .NET 4.x SystemDefaultTlsVersions and SchUseStrongCrypto = 1. Never touches TLS 1.0/1.1. Needs a restart; saves a rollback script."/>
                   <Button x:Name="HealthCheckerButton" Content="Run Health Checker..." ToolTip="Microsoft's HealthChecker.ps1 (signature-checked) in a new Exchange Management Shell window; read-only; opens its HTML report."/>
                 </WrapPanel>
               </StackPanel>
@@ -6421,7 +6517,7 @@ function New-MainWindow {
 }
 
 $script:ActionButtons = 'ReloadServersButton', 'RefreshButton', 'BrowseButton', 'ValidateButton', 'LoadAcmeButton', 'UseInstalledButton', 'RefreshInstalledButton', 'ImportButton', 'EnableButton', 'ConnectorPreviewButton', 'ConnectorUpdateButton', 'VerifyButton', 'LoadOldButton', 'RemoveButton',
-'AuthRenewButton', 'CsrCreateButton', 'CsrCompleteButton', 'RollbackButton', 'EdgePackageButton', 'HaproxyPackageButton', 'AuthUploadButton', 'HybridAppCheckButton', 'HybridAppSetupButton', 'ReportRunButton', 'ReportTaskButton', 'UpdateCheckButton', 'UrlCheckButton', 'UrlFixButton', 'SecurityCheckButton', 'HealthCheckerButton', 'AsaCheckButton', 'AsaRollButton', 'MailSecCheckButton', 'DanePublishButton', 'DaneCleanupButton', 'MtaStsCreateButton', 'GraphCheckButton', 'GraphEnableButton', 'FreeBusyButton', 'CloudFindButton', 'CloudLinkButton', 'CloudSyncButton', 'CloudVerifyButton', 'ExoCheckButton', 'ExoUpdateButton', 'LeTaskCreateButton', 'LeTaskTestButton', 'RestartButton',
+'AuthRenewButton', 'CsrCreateButton', 'CsrCompleteButton', 'RollbackButton', 'EdgePackageButton', 'HaproxyPackageButton', 'AuthUploadButton', 'HybridAppCheckButton', 'HybridAppSetupButton', 'ReportRunButton', 'ReportTaskButton', 'UpdateCheckButton', 'UrlCheckButton', 'UrlFixButton', 'SecurityCheckButton', 'TlsFixButton', 'HealthCheckerButton', 'AsaCheckButton', 'AsaRollButton', 'MailSecCheckButton', 'DanePublishButton', 'DaneCleanupButton', 'MtaStsCreateButton', 'GraphCheckButton', 'GraphEnableButton', 'FreeBusyButton', 'CloudFindButton', 'CloudLinkButton', 'CloudSyncButton', 'CloudVerifyButton', 'ExoCheckButton', 'ExoUpdateButton', 'LeTaskCreateButton', 'LeTaskTestButton', 'RestartButton',
 'LeInstallModuleButton', 'LeRecheckModuleButton', 'LeZeroSslEabButton', 'LeCfTestButton', 'LeFillCertButton', 'LeFillNamesButton', 'LePluginParamsButton', 'LeTestHttpButton', 'LeRequestButton', 'LeCheckDnsButton', 'LeContinueButton', 'LeCleanupButton'
 
 function Invoke-UiAction {
@@ -6486,6 +6582,7 @@ function Register-UiEvents {
     $ui.UrlCheckButton.Add_Click({ Invoke-UiAction 'Check URLs' { Invoke-UrlCheck } })
     $ui.UrlFixButton.Add_Click({ Invoke-UiAction 'Fix URLs' { Invoke-UrlFix } })
     $ui.SecurityCheckButton.Add_Click({ Invoke-UiAction 'Server security check' { Invoke-SecurityCheck } })
+    $ui.TlsFixButton.Add_Click({ Invoke-UiAction 'Fix TLS settings' { Invoke-TlsFix } })
     $ui.HealthCheckerButton.Add_Click({ Invoke-UiAction 'Health Checker' { Start-HealthChecker } })
     $ui.AsaCheckButton.Add_Click({ Invoke-UiAction 'Check ASA' { Invoke-AsaCheck } })
     $ui.AsaRollButton.Add_Click({ Invoke-UiAction 'Roll ASA credential' { Invoke-AsaRoll } })
