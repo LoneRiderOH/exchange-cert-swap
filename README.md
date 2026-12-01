@@ -76,6 +76,7 @@ It covers the whole process: inventory, validation, import, enable, SMTP connect
 | Network | From the machine running the tool to each server's FQDN on TCP 443 (and 25 for the SMTP check, 995/993 for POP/IMAP). **PowerShell remoting** (WinRM, 5985) to each server for the Auth certificate renewal, the rolling restart and the server builds in the hybrid app check. Remote service control (RPC/SMB, 135/445) to restart Frontend Transport and POP/IMAP. Outbound HTTPS to `dns.google` or `cloudflare-dns.com` for the DANE check (skipped if blocked). Tab 6: remoting also for the TLS, Extended Protection and build checks; `api.github.com`/`github.com` for updates, Health Checker and the hybrid script; `api.cloudflare.com` for TLSA publishing. |
 | Certificate | A PFX (`.pfx`/`.p12`) **with private key**, ideally including the intermediate CA certificates, **or** a free ACME certificate (see below) |
 | Hybrid (optional) | Step D: the [ExchangeOnlineManagement](https://www.powershellgallery.com/packages/ExchangeOnlineManagement) module (the tool offers to install it for the current user, and also finds a copy installed from PowerShell 7) and an Exchange administrator in Exchange Online. Auth certificate upload: a Global Administrator or Application Administrator in Entra ID, outbound HTTPS to `github.com` and Microsoft Graph, and a domain-joined machine. |
+| Cloud mailboxes (tab 7) | Entra Connect **Sync** (not Cloud Sync). An Exchange administrator in Exchange Online. The [Microsoft.Graph.Authentication](https://www.powershellgallery.com/packages/Microsoft.Graph.Authentication) module (the tool offers to install it); an admin consents to `User.Read.All`, `RoleManagement.Read.Directory` and `OnPremDirectorySynchronization.Read.All`, plus `User.ReadWrite.All` for hard match. Optional: PowerShell remoting to the Entra Connect server for the sync scope check and the delta sync. Rights to create users in the target OU (Recipient Management on-premises). |
 | Free certificates only | The [Posh-ACME](https://www.powershellgallery.com/packages/Posh-ACME) module (the tool can install it), outbound HTTPS to the CA's ACME server, and public DNS names. HTTP-01 also needs inbound port 80 from the internet to the Exchange servers and admin share access (`\\server\C$`) to each server. |
 
 **Not supported:** Exchange 2013 or older. Edge Transport servers aren't in Active Directory, so the tool can't reach them; it creates an [install package](#edge-transport-servers) for them instead.
@@ -311,7 +312,7 @@ The script:
 1. converts the PFX with `openssl` **on the HAProxy host**, so the key is never written unencrypted on Windows;
 2. checks the thumbprint and that the key belongs to the certificate;
 3. writes certificate + chain + key with mode `600`;
-4. backs up the previous file to `/root/haproxy-cert-backups` (not into the certificate folder, because HAProxy loads every file in a `crt` folder);
+4. backs up the previous file to `/root/haproxy-cert-backups` (not into the certificate folder, because HAProxy loads every file in a `crt` folder). Each backup is named `<file>.<timestamp>`, with `-1`, `-2`... added if a backup from the same second exists, so a backup is never overwritten;
 5. runs `haproxy -c` and reloads HAProxy. If the check fails, it puts the previous file back.
 
 Settings: `HAPROXY_CFG`, `BACKUP_DIR` and `PFXPASS` (asked for if not set). Then add the HAProxy address on tab 4 to check it. **Delete the folder afterwards**, because it contains the private key.
@@ -640,7 +641,7 @@ The SHA-256 file comes from the same release. It proves that the download is com
 - the renewal task: the registered command, user and password handling, and the test run (with Task Scheduler mocked);
 - the follow-up after Exchange switches to the scheduled Auth certificate;
 - the Edge package;
-- the HAProxy package: the script runs for real with bash and `openssl` against a throwaway PFX (check only, install, backup, failed `haproxy -c`, wrong PFX, `haproxy` missing). It is skipped if Git for Windows isn't installed;
+- the HAProxy package: the script runs for real with bash and `openssl` against a throwaway PFX (check only, install, backup, two runs in the same second, failed `haproxy -c`, wrong PFX, `haproxy` missing). It is skipped if Git for Windows isn't installed;
 - unattended renewal, including `-ForceRenew`, which must not reuse the certificate already on IIS;
 - tab 6:
   - the expiry report (levels, pins to missing certificates, served certificates, `-Report` e-mail, the task);
@@ -671,9 +672,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-Lint.ps1
 - **Releases** (`.github/workflows/release.yml`): set `$script:ToolVersion` in the script, commit, then push a tag with the same version:
 
   ```powershell
-  git tag -a v1.0.3 -m "What changed (becomes the release notes)"
-  git push origin v1.0.3
+  git tag -a --cleanup=verbatim v1.1.1 -m "What changed (becomes the release notes)"
+  git push origin v1.1.1
   ```
+
+  `--cleanup=verbatim` keeps lines that start with `#`, so markdown headings stay in the release notes.
 
   The workflow:
   1. runs CI;
@@ -681,6 +684,18 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-Lint.ps1
   3. checks that the script parses;
   4. publishes `ExchangeCertTool.ps1` and `ExchangeCertTool.ps1.sha256`, the two files the [self-update](#updates) reads;
   5. downloads them again to verify the hash.
+
+### Changelog
+
+The full notes are on the [releases page](https://github.com/LoneRiderOH/exchange-cert-swap/releases).
+
+| Version | Changes |
+|---|---|
+| **1.1.1** | HAProxy install script: a backup made in the same second no longer overwrites the earlier one. Release pipeline: reading the tag message no longer fails on git's progress output. |
+| **1.1.0** | New [tab 7 "Cloud mailboxes"](#cloud-mailboxes-without-an-on-premises-object-tab-7): links Exchange Online mailboxes created in the cloud to a new on-premises remote mailbox (soft or hard match), with delta sync and verification. |
+| **1.0.3** | First release built by the pipeline: static analysis (PSScriptAnalyzer), CI on every push, and tag-driven releases with a SHA-256 file. |
+| **1.0.2** | Tab 6 *Fix URLs*: suggests the namespace the existing URLs use (or `mail.<domain>`) and `autodiscover.<domain>`, and warns when a box holds the bare domain. |
+| **1.0.1** | Self-update no longer installs twice in one session, and keeps the `.bak` of the previous version. |
 
 For your own experiments, dot-source the script with `-LoadOnly`. This defines the functions and builds the window without connecting to Exchange or showing it, so you can supply mock Exchange cmdlets:
 
