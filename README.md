@@ -11,7 +11,7 @@ It covers the whole process: inventory, validation, import, enable, SMTP connect
 
 ![Main window](docs/main-window.png)
 
-**Contents:** [Features](#features) · [Requirements](#requirements) · [Quick start](#quick-start) · [Step-by-step](#step-by-step) · [Certificate already issued or installed](#certificate-already-issued-or-installed) · [CSR](#commercial-or-internal-ca-csr) · [Auth certificate](#auth-oauth-certificate) · [SMTP connectors](#smtp-connectors-default-frontend) · [Hybrid](#hybrid-exchange-online) · [POP3/IMAP4](#pop3-and-imap4) · [Mail flow checks](#mail-flow-checks) · [Rollback](#rollback) · [Edge](#edge-transport-servers) · [HAProxy](#haproxy-tls-termination) · [Free certificates](#free-certificates-acme) · [Automatic renewal](#automatic-renewal--renew) · [Things to know](#things-to-know) · [Known limitations](#known-limitations) · [Admin tools (tab 6)](#admin-tools-tab-6) · [Updates](#updates) · [Testing](#testing-without-exchange) · [Parameters](#parameters)
+**Contents:** [Features](#features) · [Requirements](#requirements) · [Quick start](#quick-start) · [Step-by-step](#step-by-step) · [Certificate already issued or installed](#certificate-already-issued-or-installed) · [CSR](#commercial-or-internal-ca-csr) · [Auth certificate](#auth-oauth-certificate) · [SMTP connectors](#smtp-connectors-default-frontend) · [Hybrid](#hybrid-exchange-online) · [POP3/IMAP4](#pop3-and-imap4) · [Mail flow checks](#mail-flow-checks) · [Rollback](#rollback) · [Edge](#edge-transport-servers) · [HAProxy](#haproxy-tls-termination) · [Free certificates](#free-certificates-acme) · [Automatic renewal](#automatic-renewal--renew) · [Things to know](#things-to-know) · [Known limitations](#known-limitations) · [Admin tools (tab 6)](#admin-tools-tab-6) · [Cloud mailboxes (tab 7)](#cloud-mailboxes-without-an-on-premises-object-tab-7) · [Updates](#updates) · [Testing](#testing-without-exchange) · [Parameters](#parameters)
 
 ## Features
 
@@ -47,6 +47,7 @@ It covers the whole process: inventory, validation, import, enable, SMTP connect
 - **Rolling restart**: `iisreset /noforce` and a Frontend Transport restart, one server at a time, waiting until each server answers on 443 again.
 - **Automatic renewal**: `-Renew` renews a free certificate and installs it on all servers. A button creates the scheduled task, and another tests it once through Task Scheduler without changing anything. See [Automatic renewal](#automatic-renewal--renew).
 - **Admin tools (tab 6)**: daily certificate expiry report by e-mail, **Fix Exchange URLs**, TLS settings and Extended Protection checks, Microsoft's Health Checker, Kerberos ASA check and roll, DANE (TLSA publishing via Cloudflare), MTA-STS and TLS-RPT, Graph API readiness for hybrid and a free/busy test. See [Admin tools](#admin-tools-tab-6).
+- **Cloud mailboxes without an on-premises object (tab 7)**: finds Exchange Online mailboxes created in the cloud instead of through hybrid. For one user at a time, it creates the on-premises remote mailbox with the cloud mailbox's ExchangeGuid, so Entra Connect matches it to the existing cloud user by soft match or hard match, and checks the result. See [Cloud mailboxes](#cloud-mailboxes-without-an-on-premises-object-tab-7).
 - **Self-update**: checks GitHub releases at start and installs a new version only after checking its SHA-256, that it parses, its version and (if your copy is signed) its signer. See [Updates](#updates).
 - **Safe removal of the old certificate**: a certificate is removed only if:
   - its server passed verification
@@ -100,7 +101,8 @@ It covers the whole process: inventory, validation, import, enable, SMTP connect
 > - tab 3: Steps A to D, *Roll back*;
 > - tab 4: *Rolling restart*;
 > - tab 5: removal;
-> - tab 6: the buttons ending in `...` (*Fix URLs*, *Roll ASA*, *Publish/Remove TLSA*, *Enable Graph API flow*, the report task).
+> - tab 6: the buttons ending in `...` (*Fix URLs*, *Roll ASA*, *Publish/Remove TLSA*, *Enable Graph API flow*, the report task);
+> - tab 7: *Create on-premises object for selected...* and *Run delta sync...*.
 
 | Tab | What happens | Changes anything? |
 |---|---|---|
@@ -111,6 +113,7 @@ It covers the whole process: inventory, validation, import, enable, SMTP connect
 | **4. Verify** | Checks that Exchange has the new certificate enabled for IIS and SMTP and that it is served on port 443 (and 995/993 for POP/IMAP). You can add extra endpoints, such as `mail.contoso.com` or a load balancer address, to check too; they must serve the new certificate. **Rolling restart** restarts IIS and Frontend Transport one server at a time if a server still serves the old certificate. | No (except Rolling restart) |
 | **5. Remove old certificate** *(optional)* | Click **Load candidates**. The `Blockers` column shows why a certificate can't be removed yet. Select the rows to remove and confirm. | Yes |
 | **6. Admin tools** | Report, URLs, security checks, DANE/MTA-STS, hybrid checks, updates. See [Admin tools](#admin-tools-tab-6). | Only the buttons ending in `...` |
+| **7. Cloud mailboxes** | Find cloud-only Exchange Online mailboxes and give them an on-premises object, one user at a time. See [Cloud mailboxes](#cloud-mailboxes-without-an-on-premises-object-tab-7). | Only the buttons ending in `...` |
 
 ## Certificate already issued or installed
 
@@ -525,6 +528,55 @@ Nothing is published.
 
   When you're signed in to Exchange Online (tab 3, *Check Exchange Online connectors*), it also checks the cloud IntraOrganizationConnector and runs `Test-OAuthConnectivity` from Exchange Online to your EWS URL. It checks the configuration, but it doesn't look up a calendar.
 
+## Cloud mailboxes without an on-premises object (tab 7)
+
+In hybrid, new mailboxes should be created on-premises (`New-RemoteMailbox`, or *Office 365 mailbox* in the on-premises EAC). A mailbox created directly in Exchange Online has no on-premises object. That causes three problems:
+- on-premises senders and relay applications get `550 5.1.10 RESOLVER.ADR.RecipientNotFound`;
+- the mailbox can't be managed on-premises;
+- the cloud user stays cloud-only.
+
+Tab 7 follows Microsoft's fix ([KB 3197393](https://learn.microsoft.com/en-us/troubleshoot/exchange/email-delivery/ndr/recipientnotfound-ndr)), with the matching rules from [Configure Microsoft Entra Connect for an existing tenant](https://learn.microsoft.com/en-us/entra/identity/hybrid/connect/how-to-connect-install-existing-tenant). It covers **Entra Connect Sync** and the case where the user doesn't exist in AD yet. A user who already exists in AD without Exchange attributes isn't covered.
+
+### Find cloud mailboxes (read-only)
+
+You sign in to Exchange Online and, if the box is ticked, to Microsoft Graph with read scopes. The tool lists every mailbox with `IsDirSynced = False` (user, shared, room, equipment) and plans each one. A user is **Blocked** when:
+- something on-premises already uses one of its addresses, its UPN or its logon name. The most common case is a mail contact created for routing; remove it first;
+- its primary domain isn't an on-premises accepted domain, or its UPN suffix isn't a UPN suffix of the forest;
+- no `*.mail.onmicrosoft.com` routing domain is accepted on-premises (the HCW hasn't run);
+- Entra ID already shows the user as synced from AD.
+
+A user is **Blocked (matching)** when Entra ID would refuse the match:
+- it has a directory role, assigned or eligible. Entra ID refuses to match admin accounts: remove the role, do the match, then add it back;
+- the tenant blocks the method it needs: `BlockSoftMatchEnabled`, or `BlockCloudObjectTakeoverThroughHardMatchEnabled`.
+
+A user that still has an `onPremisesImmutableId` from an earlier sync can't be soft-matched (`InvalidSoftMatch`), so the tool offers hard match.
+
+If you enter the **Entra Connect Sync server**, the tool reads it through PowerShell remoting: the sync scope (OU inclusions and exclusions), the source anchor attribute and staging mode.
+
+### Create on-premises object for selected... (one user)
+
+Enter the OU for the new AD user, which must be in the sync scope. For a user mailbox, also enter an initial password; it is never logged. Choose **Soft** or **Hard** match. The tool reads everything again, refuses if anything blocks, and shows the full plan before it changes anything:
+1. `New-RemoteMailbox` (`-Shared`, `-Room` or `-Equipment` for those types; they get no password), with the same name, alias, UPN and primary address as the cloud mailbox, and the remote routing address.
+2. `Set-RemoteMailbox` on the same domain controller:
+   - `-ExchangeGuid` set to the cloud mailbox's (and `-ArchiveGuid` if it has an archive), so Exchange Online keeps the existing mailbox;
+   - every cloud address (aliases, X500, SIP, plus the cloud `LegacyExchangeDN` as X500) with the email address policy off, so the sync doesn't remove aliases.
+3. `Set-User` copies the profile (title, department, phone, address...) from the cloud. After the match, AD becomes the source, and cloud values that AD doesn't have can be cleared.
+4. **Hard match only**: sets the cloud user's `onPremisesImmutableId` (Microsoft Graph, `User.ReadWrite.All`) to the Base64 `objectGUID` of the new AD user, before the first sync. That is the value Entra Connect uses with the default `mS-DS-ConsistencyGuid` or `objectGUID` anchor.
+
+> [!WARNING]
+> - **Password**: with password hash sync, the AD password replaces the user's cloud password at the next sync. Tell the user.
+> - **Rollback works only before the next sync.** Until then, `Remove-RemoteMailbox` on the new user undoes it; the tool logs the command. After the sync, deleting the AD user deletes the cloud user and soft-deletes the mailbox.
+> - If setting the ExchangeGuid fails, fix it or delete the new user **before the next sync**. The tool says so.
+
+### Run delta sync... and Verify selected
+
+**Run delta sync...** runs `Start-ADSyncSyncCycle -PolicyType Delta` on the sync server through remoting. The AD change must have replicated to the domain controller Entra Connect reads.
+
+**Verify selected** checks that:
+- the cloud mailbox is now synced from AD;
+- the on-premises and cloud ExchangeGuid are equal, and the cloud ExchangeGuid hasn't changed;
+- Entra ID didn't create a **second user** for the AD object, which means a failed match. In that case, check the export errors in Entra Connect.
+
 ## Updates
 
 At start (switch it off on tab 6) and with **Check for updates now**, the tool reads the latest release of this repository. When a newer version exists, it shows the release notes:
@@ -565,6 +617,7 @@ The SHA-256 file comes from the same release. It proves that the download is com
 ## Known limitations
 
 - **Rollback** needs the old certificate to be still installed. Snapshots from older versions of the tool don't record self-signed IIS certificates or empty POP/IMAP names, so those aren't restored from them.
+- **Tab 7 (cloud mailboxes)** is tested against mocked Exchange, Exchange Online, Microsoft Graph and the Entra Connect server only. Try it on a test user first, in Dry run, then live. Entra Connect **Cloud Sync** and users who already exist in AD aren't covered.
 - **Tab 6 tools** are tested against mocked Exchange, Cloudflare, DNS, remoting, Task Scheduler and GitHub. The self-update test does the real install path on a copy of the script. Run each check once in your environment before relying on it.
 - **`-Renew` and the renewal task** are tested here against mocked Exchange and Task Scheduler cmdlets. On your server, **Test the task...** does one real dry run through Task Scheduler. Use it before relying on the task.
 - **Exchange Online and Entra ID** (Step D, the Auth upload, the hybrid app setup) need an interactive sign-in, so unattended `-Renew` can't change anything there. Step D and the hybrid app check and setup have been tested against mocked cmdlets only. The Auth upload, creating the app and the clean-up are done by Microsoft's script, which the tool only starts.
@@ -595,6 +648,7 @@ The SHA-256 file comes from the same release. It proves that the download is com
   - TLS and Extended Protection findings, the ASA check and roll, Health Checker;
   - DANE publish and clean-up (the new certificate's record is never deleted), MTA-STS policies and files;
   - Graph readiness and enabling, the free/busy test;
+- tab 7: OU sync scope, the address list, the source anchor, each blocker (routing contact, admin role, matching blocks, old immutable ID, UPN suffix), soft and hard match (dry run and live), shared mailboxes, a failed ExchangeGuid step, the delta sync, and verification (not synced, linked, duplicate user, changed ExchangeGuid);
 - the self-update: SHA-256 mismatch, wrong version, skip a version, offline, and a real install with backup on a copy of the script.
 
 It prints PASS/FAIL per check and exits with 1 if any check fails:

@@ -1289,6 +1289,182 @@ Remove-Item function:Start-Process, function:Show-InfoBox, function:Test-HttpsRe
 $global:Evo = @(); $global:Ovr = @(); $script:ui.DryRunCheck.IsChecked = $true; Reset-MockOrg
 
 # ---------------------------------------------------------------------------------------------
+# Tab 7: cloud mailboxes without an on-premises object (Exchange Online, Graph and the sync server mocked)
+# ---------------------------------------------------------------------------------------------
+$origCx = ${function:Connect-ExoSession}; $origUpn = ${function:Get-OnPremUpnSuffixes}
+function Connect-ExoSession { }
+function Get-OnPremUpnSuffixes { @('contoso.com', 'contoso.local') }
+function global:Get-AcceptedDomain { foreach ($d in 'contoso.com', 'fabrikam.com', 'contoso.mail.onmicrosoft.com') { [pscustomobject]@{ DomainName = $d; DomainType = 'Authoritative'; Default = ($d -eq 'contoso.com') } } }
+$g = @{ Anna = 'aaaaaaaa-1111-1111-1111-111111111111'; Arch = 'abababab-1111-1111-1111-111111111111'; Bob = 'bbbbbbbb-2222-2222-2222-222222222222'; Carl = 'cccccccc-3333-3333-3333-333333333333'; Dora = 'dddddddd-4444-4444-4444-444444444444'; Eve = 'eeeeeeee-5555-5555-5555-555555555555'; Shared = '5a5a5a5a-6666-6666-6666-666666666666' }
+function New-CloudMbx($Name, $Alias, $Upn, $Type, $Guid, [string[]]$Extra = @(), $Arch = '', $ArchStatus = 'None') {
+    [pscustomobject]@{ Name = $Name; DisplayName = "$Name (Cloud)"; Alias = $Alias; UserPrincipalName = $Upn; PrimarySmtpAddress = $Upn; RecipientTypeDetails = $Type; ExchangeGuid = $Guid
+        ArchiveGuid = $Arch; ArchiveStatus = $ArchStatus; IsDirSynced = $false; LegacyExchangeDN = "/o=ExchangeLabs/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)/cn=Recipients/cn=$Alias"
+        EmailAddresses = @("SMTP:$Upn", "smtp:$Alias@contoso.onmicrosoft.com") + $Extra }
+}
+function Reset-CloudOrg {
+    $global:CloudMbx = @(
+        (New-CloudMbx 'Anna Smith' 'anna' 'anna@contoso.com' 'UserMailbox' $g.Anna @('smtp:a.smith@fabrikam.com', 'SPO:SPO_x@SPO_y', 'SIP:anna@contoso.com', 'X500:/o=Old/cn=anna') $g.Arch 'Active'),
+        (New-CloudMbx 'Bob Jones' 'bob' 'bob@contoso.com' 'UserMailbox' $g.Bob),
+        (New-CloudMbx 'Carl Admin' 'carl' 'carl@contoso.com' 'UserMailbox' $g.Carl),
+        (New-CloudMbx 'Dora Old' 'dora' 'dora@contoso.com' 'UserMailbox' $g.Dora @('smtp:dora@contoso.mail.onmicrosoft.com')),
+        (New-CloudMbx 'Eve Other' 'eve' 'eve@other.org' 'UserMailbox' $g.Eve),
+        (New-CloudMbx 'Info' 'info' 'info@contoso.com' 'SharedMailbox' $g.Shared))
+    $global:Entra = @{
+        'anna@contoso.com' = @{ id = 'u-anna'; onPremisesImmutableId = $null; onPremisesSyncEnabled = $null; roles = @() }
+        'bob@contoso.com'  = @{ id = 'u-bob'; onPremisesImmutableId = $null; onPremisesSyncEnabled = $null; roles = @() }
+        'carl@contoso.com' = @{ id = 'u-carl'; onPremisesImmutableId = $null; onPremisesSyncEnabled = $null; roles = @('Exchange Administrator') }
+        'dora@contoso.com' = @{ id = 'u-dora'; onPremisesImmutableId = 'T2xkQW5jaG9yPT0='; onPremisesSyncEnabled = $null; roles = @() }
+        'eve@other.org'    = @{ id = 'u-eve'; onPremisesImmutableId = $null; onPremisesSyncEnabled = $null; roles = @() }
+        'info@contoso.com' = @{ id = 'u-info'; onPremisesImmutableId = $null; onPremisesSyncEnabled = $null; roles = @() } }
+    $global:EntraExtra = @()
+    $global:Features = @{ blockSoftMatchEnabled = $false; blockCloudObjectTakeoverThroughHardMatchEnabled = $false }
+    $global:OnPremRecipients = @([pscustomobject]@{ Name = 'Bob Jones (routing)'; RecipientTypeDetails = 'MailContact'; Addresses = @('bob@contoso.com') })
+    $global:RemoteMbx = @{}; $global:Patches = @(); $global:SetRemoteFail = $false
+    $global:SyncInfo = [pscustomobject]@{ Staging = $false; CycleEnabled = $true; NextSyncUtc = (Get-Date).AddMinutes(25); Anchor = 'mS-DS-ConsistencyGuid'
+        Partitions = @([pscustomobject]@{ Name = 'DC=contoso,DC=local'; Include = @('OU=Staff,DC=contoso,DC=local'); Exclude = @('OU=NoSync,OU=Staff,DC=contoso,DC=local') }) }
+}
+function global:Get-CloudMailbox { [CmdletBinding()] param($Identity, $ResultSize, $Filter, $RecipientTypeDetails)
+    if ($Identity) { $CloudMbx | Where-Object { $_.PrimarySmtpAddress -eq $Identity } } else { $global:CloudFilter = $Filter; $CloudMbx | Where-Object { -not $_.IsDirSynced } } }
+function global:Get-CloudUser { [CmdletBinding()] param($Identity) [pscustomobject]@{ FirstName = 'Anna'; LastName = 'Smith'; Title = 'Buyer'; Department = 'Sales'; City = 'Springfield'; Phone = '' } }
+function global:Get-Recipient { [CmdletBinding()] param($Filter, $ResultSize) foreach ($r in $OnPremRecipients) { foreach ($a in $r.Addresses) { if ($Filter -eq "EmailAddresses -eq 'smtp:$a'") { $r } } } }
+function global:Get-User { [CmdletBinding()] param($Filter, $ResultSize) }
+function global:Get-OrganizationalUnit { [CmdletBinding()] param($Identity, [switch]$SingleNodeOnly)
+    $dn = switch ($Identity) { 'contoso.local/Staff' { 'OU=Staff,DC=contoso,DC=local' } 'contoso.local/Staff/NoSync' { 'OU=NoSync,OU=Staff,DC=contoso,DC=local' } default { throw "OU $Identity not found" } }
+    [pscustomobject]@{ DistinguishedName = $dn } }
+function global:New-RemoteMailbox { [CmdletBinding()] param($Name, $Alias, $UserPrincipalName, $SamAccountName, $PrimarySmtpAddress, $RemoteRoutingAddress, $OnPremisesOrganizationalUnit, $DisplayName, $FirstName, $LastName, $Password, [switch]$Shared, [switch]$Room, [switch]$Equipment, [switch]$ResetPasswordOnNextLogon)
+    $global:NewRm = $PSBoundParameters; $Calls.Add("New-RemoteMailbox $UserPrincipalName")
+    [pscustomobject]@{ DistinguishedName = "CN=$Name,$OnPremisesOrganizationalUnit"; Guid = '0f0f0f0f-1234-4321-abcd-0123456789ab'; OriginatingServer = 'DC01.contoso.local' } }
+function global:Set-RemoteMailbox { [CmdletBinding()] param($Identity, $ExchangeGuid, $ArchiveGuid, $EmailAddressPolicyEnabled, $EmailAddresses, $DomainController)
+    if ($SetRemoteFail) { throw 'The operation could not be performed (mock).' }
+    $global:SetRm = $PSBoundParameters; $Calls.Add("Set-RemoteMailbox $Identity") }
+function global:Set-User { [CmdletBinding()] param($Identity, $Title, $Department, $City, $DomainController) $global:SetUsr = $PSBoundParameters; $Calls.Add("Set-User $Identity") }
+function global:Get-RemoteMailbox { [CmdletBinding()] param($Identity) if ($RemoteMbx.ContainsKey($Identity)) { $RemoteMbx[$Identity] } }
+function Get-SyncServerInfo { param($Server) $global:SyncInfo }
+function Connect-GraphSession { param($Scopes) $global:GraphScopes = $Scopes }
+function Test-GraphConnected { $true }
+function Invoke-Graph { param([string]$Uri, [string]$Method = 'GET', $Body)
+    if ($Method -eq 'PATCH') { $id = ($Uri -split '/')[-1]; $global:Patches += "$id=$($Body.onPremisesImmutableId)"; foreach ($k in @($global:Entra.Keys)) { if ($global:Entra[$k].id -eq $id) { $global:Entra[$k].onPremisesImmutableId = $Body.onPremisesImmutableId } }; return }
+    if ($Uri -like '*/directory/onPremisesSynchronization') { return [pscustomobject]@{ value = @([pscustomobject]@{ features = [pscustomobject]$Features }) } }
+    if ($Uri -match "onPremisesImmutableId eq '([^']+)'") { $a = $Matches[1]; return [pscustomobject]@{ value = @(@($global:Entra.Values) + @($EntraExtra) | Where-Object { $_.onPremisesImmutableId -eq $a } | ForEach-Object { [pscustomobject]@{ id = $_.id; userPrincipalName = $_.upn } }) } }
+    if ($Uri -match "principalId eq '([^']+)'") {
+        $pid2 = $Matches[1]
+        if ($Uri -like '*roleEligibilitySchedules*') { throw 'needs P2 (mock)' }
+        $u = @($global:Entra.Values | Where-Object { $_.id -eq $pid2 })[0]
+        return [pscustomobject]@{ value = @($u.roles | ForEach-Object { [pscustomobject]@{ roleDefinition = [pscustomobject]@{ displayName = $_ } } }) } }
+    if ($Uri -match '/users/([^?]+)\?') { $k = [uri]::UnescapeDataString($Matches[1]); $e = $global:Entra[$k]; return [pscustomobject]@{ id = $e.id; userPrincipalName = $k; onPremisesImmutableId = $e.onPremisesImmutableId; onPremisesSyncEnabled = $e.onPremisesSyncEnabled } }
+    throw "unexpected Graph call $Method $Uri" }
+function Select-CloudRow([string[]]$Smtp) { $script:ui.CloudGrid.SelectedItems.Clear(); foreach ($rv in @($script:ui.CloudGrid.ItemsSource)) { if ($Smtp -contains "$($rv['PrimarySmtpAddress'])") { [void]$script:ui.CloudGrid.SelectedItems.Add($rv) } } }
+$cr = { param($s) @($script:CloudRows | Where-Object PrimarySmtpAddress -eq $s)[0] }
+
+Reset-CloudOrg
+$parts = $SyncInfo.Partitions
+Assert-That 'cloud: OU scope - inside an included container = in scope; excluded child = out; other OU = out; other domain = unknown' ((Test-OuInSyncScope 'OU=Sales,OU=Staff,DC=contoso,DC=local' $parts) -eq $true -and (Test-OuInSyncScope 'OU=NoSync,OU=Staff,DC=contoso,DC=local' $parts) -eq $false -and (Test-OuInSyncScope 'OU=Lab,DC=contoso,DC=local' $parts) -eq $false -and $null -eq (Test-OuInSyncScope 'OU=X,DC=fabrikam,DC=com' $parts))
+$addr = @(Get-CloudLinkAddresses -Mailbox $CloudMbx[0] -RemoteRouting 'anna@contoso.mail.onmicrosoft.com')
+Assert-That 'cloud: addresses - primary first, aliases, SIP and X500 kept, tenant onmicrosoft.com and SPO dropped, routing address and LegacyExchangeDN X500 added' ($addr[0] -ceq 'SMTP:anna@contoso.com' -and $addr -contains 'smtp:a.smith@fabrikam.com' -and $addr -contains 'SIP:anna@contoso.com' -and $addr -contains 'X500:/o=Old/cn=anna' -and -not ($addr -match 'contoso\.onmicrosoft\.com|SPO:') -and $addr -contains 'smtp:anna@contoso.mail.onmicrosoft.com' -and $addr -match '^X500:/o=ExchangeLabs' -and @($addr -cmatch '^SMTP:').Count -eq 1)
+Assert-That 'cloud: source anchor = Base64 of the objectGUID bytes' ((ConvertTo-SourceAnchor ([guid]'0f0f0f0f-1234-4321-abcd-0123456789ab')) -eq [Convert]::ToBase64String(([guid]'0f0f0f0f-1234-4321-abcd-0123456789ab').ToByteArray()))
+
+$script:ui.SyncServerBox.Text = 'SYNC01'; $script:ui.CloudGraphCheck.IsChecked = $true; $Calls.Clear()
+Find-CloudOnlyMailboxes
+Assert-That 'cloud find: reads non-synced mailboxes (IsDirSynced filter), one row each, read-only' ($CloudFilter -eq 'IsDirSynced -eq $false' -and $script:CloudRows.Count -eq 6 -and $Calls.Count -eq 0)
+Assert-That 'cloud find: plain user -> Ready (soft match), routing address built from the *.mail.onmicrosoft.com accepted domain, archive GUID kept' ((& $cr 'anna@contoso.com').Status -eq 'Ready (soft match)' -and (& $cr 'anna@contoso.com').RemoteRouting -eq 'anna@contoso.mail.onmicrosoft.com' -and (& $cr 'anna@contoso.com').ArchiveGuid -eq $g.Arch)
+Assert-That 'cloud find: on-premises routing contact with the address -> Blocked, says to remove the contact' ((& $cr 'bob@contoso.com').Status -eq 'Blocked' -and (& $cr 'bob@contoso.com').Notes -match 'MailContact.*remove it')
+Assert-That 'cloud find: user with an Exchange admin role -> Blocked (matching), names the role' ((& $cr 'carl@contoso.com').Status -eq 'Blocked (matching)' -and (& $cr 'carl@contoso.com').Notes -match 'Exchange Administrator')
+Assert-That 'cloud find: old onPremisesImmutableId -> soft match refused (InvalidSoftMatch), Ready (hard match); existing mail.onmicrosoft.com address reused' ((& $cr 'dora@contoso.com').Status -eq 'Ready (hard match)' -and (& $cr 'dora@contoso.com').Notes -match 'InvalidSoftMatch' -and (& $cr 'dora@contoso.com').RemoteRouting -eq 'dora@contoso.mail.onmicrosoft.com')
+Assert-That 'cloud find: UPN suffix and primary domain not on-premises -> Blocked' ((& $cr 'eve@other.org').Status -eq 'Blocked' -and (& $cr 'eve@other.org').Notes -match 'UPN suffix other\.org' -and (& $cr 'eve@other.org').Notes -match 'not an accepted domain')
+Assert-That 'cloud find: shared mailbox -> Ready (soft match)' ((& $cr 'info@contoso.com').Status -eq 'Ready (soft match)')
+$Features.blockSoftMatchEnabled = $true
+Find-CloudOnlyMailboxes
+Assert-That 'cloud find: tenant blocks soft match -> plain user offered as hard match' ((& $cr 'anna@contoso.com').Status -eq 'Ready (hard match)' -and (& $cr 'anna@contoso.com').Notes -match 'BlockSoftMatchEnabled')
+$Features.blockCloudObjectTakeoverThroughHardMatchEnabled = $true
+Find-CloudOnlyMailboxes
+Assert-That 'cloud find: both blocks on -> Blocked (matching)' ((& $cr 'anna@contoso.com').Status -eq 'Blocked (matching)')
+$Features.blockSoftMatchEnabled = $false; $Features.blockCloudObjectTakeoverThroughHardMatchEnabled = $false
+$script:ui.CloudGraphCheck.IsChecked = $false
+Find-CloudOnlyMailboxes
+Assert-That 'cloud find without Graph: warns that roles and matching blocks are unknown' ((& $cr 'anna@contoso.com').Status -eq 'Ready (soft match)' -and (& $cr 'anna@contoso.com').Notes -match 'Entra ID not checked')
+$script:ui.CloudGraphCheck.IsChecked = $true; Find-CloudOnlyMailboxes
+
+# Link
+$script:ui.CloudOuBox.Text = 'contoso.local/Staff'; $script:ui.CloudSoftRadio.IsChecked = $true
+$script:ui.CloudPasswordBox.Password = 'Mock-Pw.Only4Tests'
+$e = $null; Select-CloudRow 'anna@contoso.com', 'info@contoso.com'; try { Invoke-CloudMailboxLink } catch { $e = $_.Exception.Message }
+Assert-That 'cloud link: two rows selected -> refused (one user at a time)' ($e -match 'exactly one')
+Select-CloudRow 'anna@contoso.com'
+$script:ui.DryRunCheck.IsChecked = $true; $Calls.Clear()
+Invoke-CloudMailboxLink
+Assert-That 'cloud link dry run: nothing created, commands logged, password not logged' ($Calls.Count -eq 0 -and (& $cr 'anna@contoso.com').Status -like 'Dry run*' -and (& $logText) -match '\[DRY RUN\] New-RemoteMailbox' -and (& $logText) -notmatch 'Mock-Pw')
+$script:ui.DryRunCheck.IsChecked = $false; $Calls.Clear(); $mark = (& $logText).Length
+$script:ui.CloudOuBox.Text = 'contoso.local/Staff/NoSync'; $e = $null; Select-CloudRow 'anna@contoso.com'
+try { Invoke-CloudMailboxLink } catch { $e = $_.Exception.Message }
+Assert-That 'cloud link: OU outside the Entra Connect sync scope -> refused before any change' ($e -match 'not in the Entra Connect sync scope' -and $Calls.Count -eq 0)
+$script:ui.CloudOuBox.Text = 'contoso.local/Staff'; $SyncInfo.Staging = $true; $e = $null; Select-CloudRow 'anna@contoso.com'
+try { Invoke-CloudMailboxLink } catch { $e = $_.Exception.Message }
+Assert-That 'cloud link: sync server in staging mode -> refused' ($e -match 'staging mode' -and $Calls.Count -eq 0)
+$SyncInfo.Staging = $false
+$script:ui.CloudPasswordBox.Password = 'short'; $e = $null; Select-CloudRow 'anna@contoso.com'
+try { Invoke-CloudMailboxLink } catch { $e = $_.Exception.Message }
+Assert-That 'cloud link: user mailbox without a usable initial password -> refused' ($e -match 'initial password' -and $Calls.Count -eq 0)
+$script:ui.CloudPasswordBox.Password = 'Mock-Pw.Only4Tests'
+$e = $null; Select-CloudRow 'bob@contoso.com'; try { Invoke-CloudMailboxLink } catch { $e = $_.Exception.Message }
+Assert-That 'cloud link: blocked row (routing contact) -> refused with the reason' ($e -match 'Not linked' -and $e -match 'MailContact' -and $Calls.Count -eq 0)
+$e = $null; Select-CloudRow 'carl@contoso.com'; $script:ui.CloudHardRadio.IsChecked = $true; try { Invoke-CloudMailboxLink } catch { $e = $_.Exception.Message }
+Assert-That 'cloud link: admin-role user, hard match -> refused too' ($e -match 'Exchange Administrator' -and $Calls.Count -eq 0 -and $Patches.Count -eq 0)
+$script:ui.CloudSoftRadio.IsChecked = $true
+Select-CloudRow 'anna@contoso.com'
+Invoke-CloudMailboxLink
+$log = (& $logText).Substring($mark)
+Assert-That 'cloud link soft (live): New-RemoteMailbox with name, alias, UPN, logon, primary, routing, OU DN, names and a SecureString password' ($Calls[0] -eq 'New-RemoteMailbox anna@contoso.com' -and $NewRm.Name -eq 'Anna Smith' -and $NewRm.Alias -eq 'anna' -and $NewRm.SamAccountName -eq 'anna' -and $NewRm.PrimarySmtpAddress -eq 'anna@contoso.com' -and $NewRm.RemoteRoutingAddress -eq 'anna@contoso.mail.onmicrosoft.com' -and $NewRm.OnPremisesOrganizationalUnit -eq 'OU=Staff,DC=contoso,DC=local' -and $NewRm.FirstName -eq 'Anna' -and $NewRm.Password -is [securestring] -and -not $NewRm.Shared)
+Assert-That 'cloud link soft (live): Set-RemoteMailbox on the same DC with the cloud ExchangeGuid and ArchiveGuid, policy off, all addresses' ("$($SetRm.ExchangeGuid)" -eq $g.Anna -and "$($SetRm.ArchiveGuid)" -eq $g.Arch -and $SetRm.EmailAddressPolicyEnabled -eq $false -and $SetRm.DomainController -eq 'DC01.contoso.local' -and @($SetRm.EmailAddresses)[0] -ceq 'SMTP:anna@contoso.com' -and @($SetRm.EmailAddresses) -contains 'smtp:a.smith@fabrikam.com')
+Assert-That 'cloud link soft (live): cloud profile copied with Set-User (non-empty values only), no Graph change' ($SetUsr.Title -eq 'Buyer' -and $SetUsr.Department -eq 'Sales' -and -not $SetUsr.ContainsKey('Phone') -and $Patches.Count -eq 0)
+Assert-That 'cloud link soft (live): rollback logged with the warning, password never logged, row says run delta sync' ($log -match 'Rollback \(ONLY before the next directory sync\): Remove-RemoteMailbox' -and $log -notmatch 'Mock-Pw' -and (& $cr 'anna@contoso.com').Status -like 'Created on-premises*')
+$Calls.Clear(); $script:ui.CloudHardRadio.IsChecked = $true; Select-CloudRow 'dora@contoso.com'; $mark = (& $logText).Length
+Invoke-CloudMailboxLink
+$anchorExpected = ConvertTo-SourceAnchor ([guid]'0f0f0f0f-1234-4321-abcd-0123456789ab')
+Assert-That 'cloud link hard (live): signs in with User.ReadWrite.All, sets onPremisesImmutableId of the cloud user to the new objectGUID anchor and reads it back' ($GraphScopes -contains 'User.ReadWrite.All' -and $Patches -contains "u-dora=$anchorExpected" -and $global:Entra['dora@contoso.com'].onPremisesImmutableId -eq $anchorExpected)
+Assert-That 'cloud link hard (live): rollback restores the old immutableId' ((& $logText).Substring($mark) -match "onPremisesImmutableId = 'T2xkQW5jaG9yPT0='")
+$Calls.Clear(); $script:ui.CloudSoftRadio.IsChecked = $true; Select-CloudRow 'info@contoso.com'
+Invoke-CloudMailboxLink
+Assert-That 'cloud link shared mailbox: New-RemoteMailbox -Shared without a password' ($NewRm.Shared -and -not $NewRm.ContainsKey('Password') -and "$($SetRm.ExchangeGuid)" -eq $g.Shared)
+$SetRemoteFail = $true; $e = $null; $Calls.Clear(); Select-CloudRow 'info@contoso.com'
+try { Invoke-CloudMailboxLink } catch { $e = $_.Exception.Message }
+Assert-That 'cloud link: ExchangeGuid step fails -> error says to fix or delete the new user BEFORE the next sync' ($e -match 'BEFORE the next directory sync' -and $e -match 'Remove-RemoteMailbox')
+$SetRemoteFail = $false
+
+# Delta sync
+function Invoke-Command { param($ComputerName, $ScriptBlock, $ErrorAction) $global:IcTarget = $ComputerName; $global:IcText = "$ScriptBlock"; [pscustomobject]@{ Result = 'Success' } }
+$global:IcTarget = $null; $script:ui.DryRunCheck.IsChecked = $true
+Invoke-CloudDeltaSync
+Assert-That 'cloud delta sync: dry run -> nothing started' ($null -eq $IcTarget)
+$script:ui.DryRunCheck.IsChecked = $false
+Invoke-CloudDeltaSync
+Assert-That 'cloud delta sync (live): Start-ADSyncSyncCycle -PolicyType Delta on the sync server' ($IcTarget -eq 'SYNC01' -and $IcText -match 'Start-ADSyncSyncCycle -PolicyType Delta')
+Remove-Item function:Invoke-Command
+
+# Verify (the hard-match test above gave Dora the same mock anchor - clear it)
+$global:Entra['dora@contoso.com'].onPremisesImmutableId = 'T2xkQW5jaG9yPT0='
+$newGuid = '0f0f0f0f-1234-4321-abcd-0123456789ab'
+$RemoteMbx['anna@contoso.com'] = [pscustomobject]@{ ExchangeGuid = $g.Anna; Guid = $newGuid }
+Select-CloudRow 'anna@contoso.com'
+Invoke-CloudMailboxVerify
+Assert-That 'cloud verify: not synchronized yet -> Not linked yet' ((& $cr 'anna@contoso.com').Status -eq 'Not linked yet' -and (& $cr 'anna@contoso.com').Notes -match 'not synchronized from AD yet')
+$CloudMbx[0].IsDirSynced = $true; $global:Entra['anna@contoso.com'].onPremisesSyncEnabled = $true; $global:Entra['anna@contoso.com'].onPremisesImmutableId = (ConvertTo-SourceAnchor ([guid]$newGuid))
+Select-CloudRow 'anna@contoso.com'; Invoke-CloudMailboxVerify
+Assert-That 'cloud verify: synced, same ExchangeGuid on both sides, one Entra user -> Linked' ((& $cr 'anna@contoso.com').Status -eq 'Linked' -and (& $cr 'anna@contoso.com').Notes -match $g.Anna)
+$CloudMbx[0].IsDirSynced = $false; $global:Entra['anna@contoso.com'].onPremisesSyncEnabled = $null; $global:Entra['anna@contoso.com'].onPremisesImmutableId = $null
+$global:EntraExtra = @(@{ id = 'u-dup'; upn = 'anna1234@contoso.onmicrosoft.com'; onPremisesImmutableId = (ConvertTo-SourceAnchor ([guid]$newGuid)) })
+Select-CloudRow 'anna@contoso.com'; Invoke-CloudMailboxVerify
+Assert-That 'cloud verify: failed match (Entra created a second user for the AD user) -> reported with the duplicate UPN' ((& $cr 'anna@contoso.com').Notes -match 'SECOND user anna1234@contoso\.onmicrosoft\.com')
+$CloudMbx[0].ExchangeGuid = '99999999-9999-9999-9999-999999999999'
+Select-CloudRow 'anna@contoso.com'; Invoke-CloudMailboxVerify
+Assert-That 'cloud verify: cloud ExchangeGuid changed -> stop warning' ((& $cr 'anna@contoso.com').Notes -match 'ExchangeGuid changed')
+
+Set-Item function:Connect-ExoSession $origCx; Set-Item function:Get-OnPremUpnSuffixes $origUpn
+Remove-Item function:Get-SyncServerInfo, function:Connect-GraphSession, function:Test-GraphConnected, function:Invoke-Graph
+Remove-Item function:global:Get-CloudMailbox, function:global:Get-CloudUser, function:global:Get-Recipient, function:global:Get-User, function:global:Get-OrganizationalUnit, function:global:New-RemoteMailbox, function:global:Set-RemoteMailbox, function:global:Set-User, function:global:Get-RemoteMailbox
+function global:Get-AcceptedDomain { [pscustomobject]@{ DomainName = 'contoso.com'; DomainType = 'Authoritative'; Default = $true }; [pscustomobject]@{ DomainName = 'fabrikam.com'; DomainType = 'Authoritative'; Default = $false } }
+$script:ui.DryRunCheck.IsChecked = $true; $script:ui.CloudPasswordBox.Clear(); Reset-MockOrg
+
+# ---------------------------------------------------------------------------------------------
 Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 if ($script:Failures) { Write-Host "`n$($script:Failures) check(s) FAILED" -ForegroundColor Red; exit 1 }
 Write-Host "`nAll checks passed." -ForegroundColor Green
