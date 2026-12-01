@@ -41,7 +41,11 @@ jobs:
           [IO.File]::WriteAllText("$PWD\dist\ExchangeCertTool.ps1.sha256", "$hash  ExchangeCertTool.ps1`n")
           "SHA-256 $hash"
           # actions/checkout replaces an annotated tag with a lightweight one - fetch the real tag for its message
-          git fetch --force origin "+refs/tags/${tag}:refs/tags/${tag}" 2>&1 | Out-Null
+          # git writes progress to stderr, which Windows PowerShell turns into an error under 'Stop'
+          $ErrorActionPreference = 'Continue'
+          git fetch --force --quiet origin "+refs/tags/${tag}:refs/tags/${tag}" 2>&1 | Out-Null
+          if ($LASTEXITCODE) { throw "git fetch of tag $tag failed (exit $LASTEXITCODE)" }
+          $ErrorActionPreference = 'Stop'
           $notes = (git tag -l --format='%(contents)' $tag | Out-String).Trim()
           if (-not $notes) { $notes = "ExchangeCertTool $tag" }
           [IO.File]::WriteAllText("$PWD\dist\notes.md", $notes)
