@@ -490,6 +490,7 @@ bash run.sh "$T" >/dev/null 2>&1; echo "install=$? reload=$(cat reload.log 2>/de
 echo "expect=$FP"
 cp "$T" good.pem; echo older > "$T"
 FAKE_HAPROXY_RC=1 bash run.sh "$T" >/dev/null 2>&1; echo "badcfg=$? restored=$(cat "$T")"
+echo third > "$T"; bash run.sh --check "$T" >/dev/null 2>&1; FAKE_HAPROXY_RC=1 bash run.sh "$T" >/dev/null 2>&1; FAKE_HAPROXY_RC=1 bash run.sh "$T" >/dev/null 2>&1; echo "samesecond=$(ls bak | wc -l | tr -d ' ')"; ls bak | sort | tail -n +3 | while read f; do rm -f "bak/$f"; done
 sed -i "s/^THUMB=.*/THUMB='0000'/" run.sh; bash run.sh --check "$T" >/dev/null 2>&1; echo "wrongthumb=$?"
 sed -i "s/^THUMB=.*/THUMB='$FP'/" run.sh; cp good.pem "$T"; M="$(PATH=/usr/bin:/bin bash run.sh "$T" 2>&1)"; echo "nohaproxy=$? untouched=$(cmp -s good.pem "$T" && echo y || echo n) early=$(echo "$M" | grep -q 'Nothing was changed' && echo y || echo n) backups=$(ls bak | wc -l | tr -d ' ')"
 rm -rf certificate.pfx good.pem "$T" bak w
@@ -502,6 +503,7 @@ rm -rf certificate.pfx good.pem "$T" bak w
     Assert-That 'HAProxy script: installs PEM with key + right certificate, backup outside certs, reload' ($o -match "install=0 reload=1 key=2 certfp=$exp backups=1 incerts=1")
     Assert-That 'HAProxy script: haproxy -c failure restores the previous file' ($o -match 'badcfg=1 restored=older')
     Assert-That 'HAProxy script: wrong PFX (thumbprint) refused' ($o -match 'wrongthumb=1')
+    Assert-That 'HAProxy script: two runs in the same second keep separate backups (never overwritten)' ($o -match 'samesecond=4')
     Assert-That 'HAProxy script: haproxy not installed -> stops before touching the file' ($o -match 'nohaproxy=1 untouched=y early=y backups=2')
 }
 

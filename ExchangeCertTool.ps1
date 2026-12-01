@@ -141,7 +141,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not $LogDirectory) { $LogDirectory = Join-Path $PSScriptRoot 'logs' }
 $script:ToolPath = $PSCommandPath   # the scheduled renewal task runs this file
-$script:ToolVersion = '1.1.0'       # must match the GitHub release tag (vX.Y.Z); the updater checks it
+$script:ToolVersion = '1.1.1'       # must match the GitHub release tag (vX.Y.Z); the updater checks it
 $script:UpdateRepo = 'LoneRiderOH/exchange-cert-swap'
 
 if ($PSVersionTable.PSEdition -eq 'Core') {
@@ -2880,7 +2880,11 @@ if ! grep -qF "$TARGET" "$CFG" && ! grep -qF "$(dirname "$TARGET")" "$CFG"; then
 fi
 mkdir -p "$(dirname "$TARGET")" "$BACKUP_DIR"
 BACKUP=""
-if [ -f "$TARGET" ]; then BACKUP="$BACKUP_DIR/$(basename "$TARGET").$(date +%Y%m%d%H%M%S)"; cp -p "$TARGET" "$BACKUP"; echo "Backup: $BACKUP"; fi
+if [ -f "$TARGET" ]; then
+    BACKUP="$BACKUP_DIR/$(basename "$TARGET").$(date +%Y%m%d%H%M%S)"
+    n=1; while [ -e "$BACKUP" ]; do BACKUP="$BACKUP_DIR/$(basename "$TARGET").$(date +%Y%m%d%H%M%S)-$n"; n=$((n+1)); done   # never overwrite an earlier backup
+    cp -p "$TARGET" "$BACKUP"; echo "Backup: $BACKUP"
+fi
 cp "$WORK/haproxy.pem" "$TARGET.new"
 chmod 600 "$TARGET.new"
 mv -f "$TARGET.new" "$TARGET"
