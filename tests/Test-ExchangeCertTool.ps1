@@ -133,6 +133,9 @@ function Get-RemoteTlsCertificate { param($HostName, $Port, $SniName, [switch]$S
 Assert-That 'window builds and every action button exists' (@($script:ActionButtons | Where-Object { -not $script:ui[$_] }).Count -eq 0)
 Assert-That 'new option controls exist' ([bool]($script:ui.PopImapCheck -and $script:ui.AuthRenewButton -and $script:ui.RestartButton -and $script:ui.CsrCreateButton))
 Assert-That 'Write-Log writes nothing to the pipeline' (@(Write-Log 'pipeline test').Count -eq 0)
+$global:DryWhileRunning = $null
+Invoke-UiAction 'dry run lock test' { $global:DryWhileRunning = $script:ui.DryRunCheck.IsEnabled }
+Assert-That 'Dry run checkbox is locked while an action runs, unlocked after' ($global:DryWhileRunning -eq $false -and $script:ui.DryRunCheck.IsEnabled)
 Update-ServerList
 Assert-That 'hidden ListBox: all servers selected' (@(Get-SelectedServers).Count -eq 2)
 $script:ui.ServerList.SelectedItems.Clear(); [void]$script:ui.ServerList.SelectedItems.Add('EX02')
@@ -1105,7 +1108,7 @@ $bad = [ordered]@{}; foreach ($kv in $goodTls.GetEnumerator()) { $bad[$kv.Key] =
 $bad['.NET WOW6432Node\v4.0.30319 SchUseStrongCrypto'] = $null; $bad['TLS 1.2 Client Enabled'] = 0
 $global:Tls.EX02 = [pscustomobject]$bad
 $rows = Get-TlsReport -Servers @('EX01', 'EX02')
-Assert-That 'TLS: TLS 1.2 client disabled and missing 32-bit SchUseStrongCrypto -> FAIL; difference between servers -> WARN' (@($rows | Where-Object { $_.Server -eq 'EX02' -and $_.Check -eq 'TLS 1.2 Client' -and $_.Status -eq 'FAIL' }).Count -eq 1 -and @($rows | Where-Object { $_.Server -eq 'EX02' -and $_.Check -eq '.NET WOW6432Node\v4.0.30319 SchUseStrongCrypto' -and $_.Status -eq 'FAIL' }).Count -eq 1 -and @($rows | Where-Object { $_.Server -eq '(all)' -and $_.Check -eq 'TLS 1.2 Client Enabled' -and $_.Detail -match 'EX01=1, EX02=0' }).Count -eq 1)
+Assert-That 'TLS: TLS 1.2 client disabled and missing 32-bit SchUseStrongCrypto -> FAIL; difference between servers -> WARN' (@($rows | Where-Object { $_.Server -eq 'EX02' -and $_.Check -eq 'TLS 1.2 Client' -and $_.Status -eq 'FAIL' }).Count -eq 1 -and @($rows | Where-Object { $_.Server -eq 'EX02' -and $_.Check -eq '.NET WOW6432Node\v4.0.30319 SchUseStrongCrypto' -and $_.Status -eq 'FAIL' }).Count -eq 1 -and @($rows | Where-Object { $_.Server -eq '(all)' -and $_.Check -eq 'TLS 1.2 Client' -and $_.Detail -match 'EX01=on, EX02=off' }).Count -eq 1)
 
 # Fix TLS settings
 Assert-That 'TLS fix plan: correct server -> nothing to change' (@(Get-TlsFixPlan $global:Tls.EX01).Count -eq 0)
@@ -1118,21 +1121,37 @@ $global:TlsWrites = @()
 function Set-ServerTlsValues { param($Server, $Changes) $global:TlsWrites += $Server; $o = [ordered]@{}; foreach ($pp in $global:Tls[$Server].PSObject.Properties) { $o[$pp.Name] = $pp.Value }; foreach ($c in $Changes) { $o[$c.Key] = $c.New }; $global:Tls[$Server] = [pscustomobject]$o }
 $global:Shown = $null; $script:ui.DryRunCheck.IsChecked = $true; $mark = (& $logText).Length
 Invoke-TlsFix
-Assert-That 'Fix TLS (dry run): plan logged, nothing written' ($TlsWrites.Count -eq 0 -and (& $logText).Substring($mark) -match '\[DRY RUN\] EX02: .*TLS 1\.2\\Client\\Enabled = 1')
+Assert-That 'Fix TLS (dry run): plan logged, nothing written' ($global:TlsWrites.Count -eq 0 -and (& $logText).Substring($mark) -match '\[DRY RUN\] EX02: .*TLS 1\.2\\Client\\Enabled = 1')
 $script:ui.DryRunCheck.IsChecked = $false; $mark = (& $logText).Length
 Invoke-TlsFix
 $log = (& $logText).Substring($mark)
-$rbf = @(Get-ChildItem -LiteralPath (Split-Path $script:LogFile) -Filter 'Rollback-TLS_*.ps1' | Sort-Object LastWriteTime)[-1]
-$rbt = Get-Content -LiteralPath $rbf.FullName -Raw
-Assert-That 'Fix TLS (live): only EX02 written and re-checked, restart asked for, rollback script restores 0 and removes the value that was not set' ($TlsWrites -join ',' -eq 'EX02' -and @(Get-TlsFixPlan $global:Tls.EX02).Count -eq 0 -and $Shown.Message -match 'RESTART EX02' -and $rbt -match "Name 'Enabled' -Value 0" -and $rbt -match "Remove-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\\.NETFramework\\v4\.0\.30319' -Name 'SchUseStrongCrypto'" -and $log -match 'Rollback script')
-$TlsWrites = @()
+# The rollback script this run wrote (named in its log), not an older one.
+function Get-TlsRollbackText($Log) { if ($Log -match 'Rollback script: (.+?Rollback-TLS_\d+_\d+\.ps1)') { Get-Content -LiteralPath $Matches[1] -Raw } }
+$rbt = Get-TlsRollbackText $log
+Assert-That 'Fix TLS (live): only EX02 written and re-checked, restart asked for, rollback script restores 0 and removes the value that was not set' ($global:TlsWrites -join ',' -eq 'EX02' -and @(Get-TlsFixPlan $global:Tls.EX02).Count -eq 0 -and $Shown.Message -match 'RESTART EX02' -and $rbt -match "Name 'Enabled' -Value 0" -and $rbt -match "Remove-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\\.NETFramework\\v4\.0\.30319' -Name 'SchUseStrongCrypto'" -and $log -match 'Rollback script')
+$noTls12 = [ordered]@{}; foreach ($kv in $goodTls.GetEnumerator()) { $noTls12[$kv.Key] = $kv.Value }; $noTls12['TLS 1.2 Server Enabled'] = $null; $noTls12['TLS 1.2 Client Enabled'] = $null
+$global:Tls.EX03 = [pscustomobject]$noTls12
+$rows = Get-TlsReport -Servers @('EX01', 'EX02', 'EX03')
+Assert-That 'TLS check after the fix: EX02 Enabled=1/DisabledByDefault=0, EX01 DisabledByDefault not set, EX03 TLS 1.2 at the Windows default -> no WARN/FAIL' (@($rows | Where-Object { $_.Status -in 'FAIL', 'WARN' }).Count -eq 0)
+$global:Tls.Remove('EX03')
+$global:TlsWrites = @()
 Invoke-TlsFix
-Assert-That 'Fix TLS: everything correct -> nothing written, says so' ($TlsWrites.Count -eq 0 -and $Shown.Message -match 'nothing to fix')
+Assert-That 'Fix TLS: everything correct -> nothing written, says so' ($global:TlsWrites.Count -eq 0 -and $Shown.Message -match 'nothing to fix' -and $Shown.Icon -eq 'Information')
+function Get-ServerTlsSettings { param($Server) if ($Server -eq 'EX01') { throw 'WinRM cannot complete the operation' }; $global:Tls[$Server] }
+Invoke-TlsFix
+Assert-That 'Fix TLS: a server that cannot be read -> named in a WARNING box, not "all correct"' ($Shown.Message -match 'Could not read EX01' -and $Shown.Icon -eq 'Warning')
+function Get-ServerTlsSettings { param($Server) $global:Tls[$Server] }
 $global:Tls.EX02 = [pscustomobject]$bad
 function Set-ServerTlsValues { param($Server, $Changes) $global:TlsWrites += $Server }
-$TlsWrites = @(); $mark = (& $logText).Length
+$global:TlsWrites = @(); $mark = (& $logText).Length
 Invoke-TlsFix
-Assert-That 'Fix TLS: value still wrong after writing (e.g. a GPO puts it back) -> error, no rollback line for it' ((& $logText).Substring($mark) -match 'EX02: after writing, still wrong: TLS 1\.2 Client Enabled' -and $Shown.Message -match '1 failed')
+$log = (& $logText).Substring($mark)
+Assert-That 'Fix TLS: value still wrong after writing (e.g. a GPO puts it back) -> error, but restart still asked for and the old values saved' ($log -match 'EX02: written, but not verified: after writing, still wrong: TLS 1\.2 Client Enabled' -and $Shown.Message -match 'RESTART EX02' -and $Shown.Icon -eq 'Warning' -and (Get-TlsRollbackText $log) -match "Name 'Enabled' -Value 0")
+function Set-ServerTlsValues { param($Server, $Changes) throw 'Access is denied' }
+$mark = (& $logText).Length
+Invoke-TlsFix
+$log = (& $logText).Substring($mark)
+Assert-That 'Fix TLS: write fails (maybe half-way) -> error, no restart asked, old values still saved in the rollback script' ($log -match 'EX02: Access is denied - it may be partly changed' -and $Shown.Message -notmatch 'RESTART' -and $Shown.Icon -eq 'Warning' -and (Get-TlsRollbackText $log) -match "Name 'Enabled' -Value 0")
 Remove-Item function:Set-ServerTlsValues
 $script:ui.DryRunCheck.IsChecked = $true
 $global:Tls.EX02 = [pscustomobject]$bad

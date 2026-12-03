@@ -472,7 +472,7 @@ Outlook Anywhere keeps its `*ClientsRequireSsl` and authentication settings.
 | TLS 1.2 (Schannel, server and client) | Disabled: **FAIL** |
 | TLS 1.0 / 1.1 | Not disabled. Shown as INFO, with Microsoft's advice to disable them once clients are ready. |
 | .NET 4 `SystemDefaultTlsVersions` and `SchUseStrongCrypto` (64- and 32-bit) | Not `1`: **FAIL** |
-| Any of these registry values | Different between servers: **WARN**, because servers behind one load balancer should match (only the registry values are compared, not PowerShell remoting fields such as `PSComputerName`) |
+| Any of these settings | Different between servers: **WARN**, because servers behind one load balancer should match. TLS protocols are compared by their effective state (on, off, Windows default; TLS 1.2 not set counts as on), so `Enabled` = 1 / `DisabledByDefault` = 0 equals a value that isn't set. The .NET values are compared as they are. PowerShell remoting fields such as `PSComputerName` are never compared. |
 | Extended Protection (`applicationHost.config`, token checking per virtual directory) | On some servers and off on others: **WARN** |
 | Outlook Anywhere `SSLOffloading` with Extended Protection on | **FAIL**, because Outlook can't connect |
 | Load balancer endpoints (from the report and tab 4) with Extended Protection on | Serve a different certificate than Exchange: **FAIL** |
@@ -481,7 +481,7 @@ Outlook Anywhere keeps its `*ClientsRequireSsl` and authentication settings.
 - TLS 1.2 disabled: `Enabled` = 1 and `DisabledByDefault` = 0 under `SCHANNEL\Protocols\TLS 1.2\Server` or `\Client`;
 - .NET Framework 4.x (64- and 32-bit): `SystemDefaultTlsVersions` = 1 and `SchUseStrongCrypto` = 1.
 
-It shows each change with the old value, asks first and follows Dry run. Each server is read again after writing; a value that is still wrong (for example, a GPO puts it back) is reported as an error. The old values are saved as `logs\Rollback-TLS_<time>.ps1`. A value that was not set before is removed again.
+It shows each change with the old value, asks first and follows Dry run (the Dry run box is locked while an action runs). The old values are saved as `logs\Rollback-TLS_<time>.ps1` before anything is written, so a write that fails half-way can still be rolled back. A value that was not set before is removed again. Each server is read again right after writing; a value that is still wrong, or a server that can't be read, is reported as an error, and the server is still in the restart list. A GPO that enforces a value is usually only applied again at the next policy refresh or at the restart, so this check doesn't catch it: **run the security check again after the restart**.
 
 > [!IMPORTANT]
 > - The values take effect only after a **restart**. Restart one server at a time, taken out of the load balancer first. The tool doesn't restart anything.
@@ -731,6 +731,7 @@ The full notes are on the [releases page](https://github.com/LoneRiderOH/exchang
 
 | Version | Changes |
 |---|---|
+| **1.2.2** | **Fix TLS settings...** saves the old values before writing, so a server where the write or the check afterwards fails can still be rolled back (and is still in the restart list). The security check compares TLS protocols by their effective state, so a fixed server (`Enabled` = 1, `DisabledByDefault` = 0) no longer shows as *differs between servers*. The Dry run box is locked while an action runs. Servers that can't be read are named in a warning. |
 | **1.2.1** | Server security check: no more false *differs between servers* warnings for `PSComputerName` and `RunspaceId` (PowerShell remoting fields). New **Fix TLS settings...** on tab 6: sets the failing TLS 1.2 and .NET values (asks first, Dry run, rollback script, needs a restart). |
 | **1.2.0** | Tab 7 also links **existing AD users** (`Enable-RemoteMailbox`, optional move into scope) and **synced users never mail-enabled on-premises**, and supports **Entra Cloud Sync** (scope read with Graph, provision on demand). Verify now URL-encodes the anchor when it searches for a duplicate user. Buttons renamed: *Find mailboxes*, *Link selected...*, *Sync now...*. |
 | **1.1.1** | HAProxy install script: a backup made in the same second no longer overwrites the earlier one. Release pipeline: reading the tag message no longer fails on git's progress output. |

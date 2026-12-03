@@ -143,7 +143,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not $LogDirectory) { $LogDirectory = Join-Path $PSScriptRoot 'logs' }
 $script:ToolPath = $PSCommandPath   # the scheduled renewal task runs this file
-$script:ToolVersion = '1.2.1'       # must match the GitHub release tag (vX.Y.Z); the updater checks it
+$script:ToolVersion = '1.2.2'       # must match the GitHub release tag (vX.Y.Z); the updater checks it
 $script:UpdateRepo = 'LoneRiderOH/exchange-cert-swap'
 
 if ($PSVersionTable.PSEdition -eq 'Core') {
@@ -4162,7 +4162,8 @@ function Invoke-UrlFix {
 
 # ---------------------------------------------------------------------------------------------
 # Server security - tab 6: TLS settings (Schannel + .NET) compared across servers, Extended Protection,
-# and Microsoft's Exchange Health Checker. Read-only; reads the registry and IIS configuration through remoting.
+# and Microsoft's Exchange Health Checker. The checks are read-only (registry and IIS configuration through remoting);
+# "Fix TLS settings..." (Set-ServerTlsValues) WRITES Schannel and .NET registry values on the servers: asks first, follows Dry run.
 # ---------------------------------------------------------------------------------------------
 $script:HealthCheckerUrl = 'https://github.com/microsoft/CSS-Exchange/releases/latest/download/HealthChecker.ps1'
 
@@ -4219,12 +4220,20 @@ function Get-TlsReport {
         }
     }
     if ($data.Count -gt 1) {
-        $first = @($data.Keys)[0]
-        # Only the registry values: remoting adds PSComputerName/RunspaceId, which always differ.
-        foreach ($pp in @($data[$first].PSObject.Properties | Where-Object { $_.Name -match '^(TLS |\.NET )' })) {
-            $vals = @($data.Keys | ForEach-Object { "$($data[$_].($pp.Name))" })
-            if (@($vals | Select-Object -Unique).Count -gt 1) {
-                $rows.Add([pscustomobject]@{ Server = '(all)'; Status = 'WARN'; Check = $pp.Name; Detail = 'differs between servers: ' + ((@($data.Keys) | ForEach-Object { "$_=$(if ("$($data[$_].($pp.Name))") { $data[$_].($pp.Name) } else { 'not set' })" }) -join ', ') + '. Different TLS settings behind one load balancer cause intermittent failures.' })
+        # Schannel by effective state, not raw values: the fix's Enabled=1/DisabledByDefault=0 equals TLS 1.2 left at the
+        # Windows default (on). .NET by value. Remoting fields (PSComputerName, RunspaceId) are never compared.
+        $cmp = [ordered]@{}
+        foreach ($s in $data.Keys) {
+            $c = [ordered]@{}
+            foreach ($pr in 'TLS 1.0', 'TLS 1.1', 'TLS 1.2', 'TLS 1.3') {
+                foreach ($side in 'Server', 'Client') { $st = Get-TlsProtocolState $data[$s] $pr $side; $c["$pr $side"] = if ($pr -eq 'TLS 1.2' -and $st -eq 'default') { 'on' } else { $st } }
+            }
+            foreach ($pp in @($data[$s].PSObject.Properties | Where-Object { $_.Name -like '.NET *' })) { $c[$pp.Name] = if ($null -eq $pp.Value) { 'not set' } else { "$($pp.Value)" } }
+            $cmp[$s] = $c
+        }
+        foreach ($k in @($cmp[0].Keys)) {
+            if (@($cmp.Keys | ForEach-Object { $cmp[$_][$k] } | Select-Object -Unique).Count -gt 1) {
+                $rows.Add([pscustomobject]@{ Server = '(all)'; Status = 'WARN'; Check = $k; Detail = 'differs between servers: ' + ((@($cmp.Keys) | ForEach-Object { "$_=$($cmp[$_][$k])" }) -join ', ') + '. Different TLS settings behind one load balancer cause intermittent failures.' })
             }
         }
     }
@@ -4289,7 +4298,7 @@ function Invoke-TlsFix {
     $note = "TLS 1.0 and TLS 1.1 are not changed. Disabling them can break old clients, printers and partner systems; follow Microsoft's 'Exchange Server TLS configuration best practices' for that."
     if (-not $plans.Count) {
         $m = if ($unread) { "Could not read $($unread -join ', '). Nothing to fix on the other servers." } else { 'TLS 1.2 and the .NET settings are already correct on all selected servers - nothing to fix.' }
-        Write-Log $m $(if ($unread) { 'WARN' } else { 'OK' }); Show-InfoBox "$m`n`n$note" 'Fix TLS settings'; return
+        Write-Log $m $(if ($unread) { 'WARN' } else { 'OK' }); Show-InfoBox "$m`n`n$note" 'Fix TLS settings' $(if ($unread) { 'Warning' } else { 'Information' }); return
     }
     $lines = foreach ($s in $plans.Keys) { "${s}:"; foreach ($c in $plans[$s]) { "  $($c.Key): $(if ($null -eq $c.Old) { 'not set' } else { $c.Old }) -> $($c.New)" } }
     $msg = "Set the TLS values Exchange needs (Microsoft's Exchange TLS best practices)?`n`n$($lines -join "`n")`n`n" +
@@ -4304,23 +4313,29 @@ function Invoke-TlsFix {
         $ch = $plans[$s]
         try {
             Invoke-Step "${s}: $(($ch | ForEach-Object { "$($_.Path)\$($_.Name) = $($_.New)" }) -join '; ')" {
+                # Old values first: a write that fails half-way has still changed the server.
+                foreach ($c in $ch) { $rb.Add((Get-TlsRollbackLine -Server $s -Change $c)) }
                 Set-ServerTlsValues -Server $s -Changes $ch
-                $left = @(Get-TlsFixPlan (Get-ServerTlsSettings -Server $s))
-                if ($left.Count) { throw "after writing, still wrong: $(($left | ForEach-Object Key) -join ', ')" }
             }
-            foreach ($c in $ch) { $rb.Add((Get-TlsRollbackLine -Server $s -Change $c)) }
-            $done += $s
         }
-        catch { $fail++; Write-Log "${s}: $($_.Exception.Message)" ERROR }
+        catch { $fail++; Write-Log "${s}: $($_.Exception.Message) - it may be partly changed; its old values are in the rollback script." ERROR; continue }
+        if (Test-DryRun) { continue }
+        $done += $s
+        try {
+            $left = @(Get-TlsFixPlan (Get-ServerTlsSettings -Server $s))
+            if ($left.Count) { throw "after writing, still wrong: $(($left | ForEach-Object Key) -join ', ')" }
+        }
+        catch { $fail++; Write-Log "${s}: written, but not verified: $($_.Exception.Message)" ERROR }
     }
     if (Test-DryRun) { return }
     if ($rb.Count -gt 1) {
         $rbFile = Join-Path (Split-Path $script:LogFile) ('Rollback-TLS_{0:yyyyMMdd_HHmmss}.ps1' -f (Get-Date))
         Set-Content -LiteralPath $rbFile -Value $rb -Encoding UTF8; Write-Log "Rollback script: $rbFile" CMD
     }
-    $m = "Fix TLS settings: $($done.Count) server(s) changed$(if ($fail) { ", $fail failed (see the log)" })." + $(if ($done) { " RESTART $($done -join ', ') one at a time, then run the check again." } else { '' })
-    Write-Log $m $(if ($fail) { 'WARN' } else { 'OK' })
-    Show-InfoBox $m 'Fix TLS settings' $(if ($fail) { 'Warning' } else { 'Information' })
+    $m = "Fix TLS settings: $($done.Count) server(s) changed$(if ($fail) { ", $fail error(s) (see the log)" })." + $(if ($done) { " RESTART $($done -join ', ') one at a time, then run the check again." }) + $(if ($unread) { " Not checked: $($unread -join ', ')." })
+    $warn = $fail -or $unread
+    Write-Log $m $(if ($warn) { 'WARN' } else { 'OK' })
+    Show-InfoBox $m 'Fix TLS settings' $(if ($warn) { 'Warning' } else { 'Information' })
 }
 
 # Extended Protection (token checking) from applicationHost.config, Outlook Anywhere SSL offloading.
@@ -6518,7 +6533,8 @@ function New-MainWindow {
 
 $script:ActionButtons = 'ReloadServersButton', 'RefreshButton', 'BrowseButton', 'ValidateButton', 'LoadAcmeButton', 'UseInstalledButton', 'RefreshInstalledButton', 'ImportButton', 'EnableButton', 'ConnectorPreviewButton', 'ConnectorUpdateButton', 'VerifyButton', 'LoadOldButton', 'RemoveButton',
 'AuthRenewButton', 'CsrCreateButton', 'CsrCompleteButton', 'RollbackButton', 'EdgePackageButton', 'HaproxyPackageButton', 'AuthUploadButton', 'HybridAppCheckButton', 'HybridAppSetupButton', 'ReportRunButton', 'ReportTaskButton', 'UpdateCheckButton', 'UrlCheckButton', 'UrlFixButton', 'SecurityCheckButton', 'TlsFixButton', 'HealthCheckerButton', 'AsaCheckButton', 'AsaRollButton', 'MailSecCheckButton', 'DanePublishButton', 'DaneCleanupButton', 'MtaStsCreateButton', 'GraphCheckButton', 'GraphEnableButton', 'FreeBusyButton', 'CloudFindButton', 'CloudLinkButton', 'CloudSyncButton', 'CloudVerifyButton', 'ExoCheckButton', 'ExoUpdateButton', 'LeTaskCreateButton', 'LeTaskTestButton', 'RestartButton',
-'LeInstallModuleButton', 'LeRecheckModuleButton', 'LeZeroSslEabButton', 'LeCfTestButton', 'LeFillCertButton', 'LeFillNamesButton', 'LePluginParamsButton', 'LeTestHttpButton', 'LeRequestButton', 'LeCheckDnsButton', 'LeContinueButton', 'LeCleanupButton'
+'LeInstallModuleButton', 'LeRecheckModuleButton', 'LeZeroSslEabButton', 'LeCfTestButton', 'LeFillCertButton', 'LeFillNamesButton', 'LePluginParamsButton', 'LeTestHttpButton', 'LeRequestButton', 'LeCheckDnsButton', 'LeContinueButton', 'LeCleanupButton',
+'DryRunCheck'   # locked too: actions read Dry run at every step, and Write-Log lets the window take clicks mid-action
 
 function Invoke-UiAction {
     param([string]$Name, [scriptblock]$Body)
