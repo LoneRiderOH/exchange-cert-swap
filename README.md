@@ -716,7 +716,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-Lint.ps1
   git push origin v1.1.1
   ```
 
-  `--cleanup=verbatim` keeps lines that start with `#`, so markdown headings stay in the release notes.
+  `--cleanup=verbatim` keeps lines that start with `#`, so markdown headings stay in the release notes. The tag must be annotated (`-a`): a tag without a message is refused, so the commit message never ends up as release notes.
 
   The workflow:
   1. runs CI;

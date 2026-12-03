@@ -19,8 +19,11 @@ jobs:
     needs: test
     runs-on: windows-latest
     timeout-minutes: 10
+    env:
+      TAG: ${{ github.ref_name }}   # read as $env:TAG, never pasted into a script: a tag name may contain ' and ;
     steps:
-      - uses: actions/checkout@v7
+      # Pinned to a commit, not a movable tag: this job builds the script and the .sha256 the self-update trusts.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -28,7 +31,7 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = '${{ github.ref_name }}'
+          $tag = $env:TAG
           $text = Get-Content ExchangeCertTool.ps1 -Raw
           if ($text -notmatch "\`$script:ToolVersion = '(\d+\.\d+\.\d+)'") { throw '$script:ToolVersion not found in ExchangeCertTool.ps1' }
           if ("v$($Matches[1])" -ne $tag) { throw "Tag $tag does not match `$script:ToolVersion = '$($Matches[1])' - the updater would install it again and again. Fix the version or the tag." }
@@ -40,12 +43,10 @@ jobs:
           $hash = (Get-FileHash dist\ExchangeCertTool.ps1 -Algorithm SHA256).Hash
           [IO.File]::WriteAllText("$PWD\dist\ExchangeCertTool.ps1.sha256", "$hash  ExchangeCertTool.ps1`n")
           "SHA-256 $hash"
-          # actions/checkout replaces an annotated tag with a lightweight one - fetch the real tag for its message
-          # git writes progress to stderr, which Windows PowerShell turns into an error under 'Stop'
-          $ErrorActionPreference = 'Continue'
-          git fetch --force --quiet origin "+refs/tags/${tag}:refs/tags/${tag}" 2>&1 | Out-Null
-          if ($LASTEXITCODE) { throw "git fetch of tag $tag failed (exit $LASTEXITCODE)" }
-          $ErrorActionPreference = 'Stop'
+          # actions/checkout 6.0.2+ keeps the tag's annotation (the release notes). Stop rather than publish the commit message.
+          if ((git cat-file -t $tag) -ne 'tag') { throw "Tag $tag has no annotation (create it with git tag -a) - no release notes to publish." }
+          # git writes UTF-8; without this, Windows PowerShell decodes it with the console code page and garbles non-ASCII text.
+          [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
           $notes = (git tag -l --format='%(contents)' $tag | Out-String).Trim()
           if (-not $notes) { $notes = "ExchangeCertTool $tag" }
           [IO.File]::WriteAllText("$PWD\dist\notes.md", $notes)
@@ -55,7 +56,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create '${{ github.ref_name }}' dist\ExchangeCertTool.ps1 dist\ExchangeCertTool.ps1.sha256 --title '${{ github.ref_name }}' --notes-file dist\notes.md --verify-tag
+          gh release create $env:TAG dist\ExchangeCertTool.ps1 dist\ExchangeCertTool.ps1.sha256 --title $env:TAG --notes-file dist\notes.md --verify-tag
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Verify the published files
@@ -65,7 +66,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Path check | Out-Null
-          gh release download '${{ github.ref_name }}' --dir check
+          gh release download $env:TAG --dir check
           $expected = ((Get-Content check\ExchangeCertTool.ps1.sha256 -Raw) -split '\s+')[0]
           $actual = (Get-FileHash check\ExchangeCertTool.ps1 -Algorithm SHA256).Hash
           if ($expected -ne $actual) { throw "Published SHA-256 mismatch: $expected vs $actual" }
