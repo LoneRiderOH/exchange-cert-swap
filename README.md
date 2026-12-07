@@ -476,6 +476,17 @@ Outlook Anywhere keeps its `*ClientsRequireSsl` and authentication settings.
 | Extended Protection (`applicationHost.config`, token checking per virtual directory) | On some servers and off on others: **WARN** |
 | Outlook Anywhere `SSLOffloading` with Extended Protection on | **FAIL**, because Outlook can't connect |
 | Load balancer endpoints (from the report and tab 4) with Extended Protection on | Serve a different certificate than Exchange: **FAIL** |
+| Mitigation for the OWA zero-day **CVE-2026-145693** (exploited, no security update yet, December 2026) | No enabled outbound URL Rewrite rule adds `Content-Security-Policy` to OWA: **FAIL**, with what to do (see below) |
+
+**CVE-2026-145693** is an XSS in Outlook on the web, triggered by a crafted e-mail. It affects Exchange SE, 2016 and 2019 (Exchange Online is not affected). Microsoft's mitigation is the same as for CVE-2026-42897: an outbound IIS URL Rewrite rule that adds a `Content-Security-Policy` header to OWA. The check looks for that rule by what it does, in `applicationHost.config` and the OWA `web.config` files, whatever its name (EEMS and EOMT name it differently). It doesn't trust the build number: EOMT (v26.11.10) skips every server on 15.2.2562.45 (July 2026 SU) or newer as "code fix applied", and EEMS was reported to skip it on the November 2026 SU, but that fix is for CVE-2026-42897 and does not cover this CVE. When the rule is missing, the result says:
+- to install the IIS URL Rewrite module, if it's missing;
+- how to unblock a blocked EEMS mitigation (`Set-ExchangeServer -MitigationsBlocked @{Remove='M2',...}`) or turn EEMS on;
+- to use **Apply CVE-2026-145693 mitigation...** (below);
+- or to apply it with [EOMT](https://aka.ms/UnifiedEOMT): `.\EOMT.ps1 -CVE "CVE-2026-42897"` (EOMT only knows the May ID, and skips every server on 15.2.2562.45 or newer).
+
+**Apply CVE-2026-145693 mitigation...** adds exactly the rule EOMT creates, with EOMT's names, on the selected servers that don't have it, including servers EOMT skips: the outbound rule `EOMT OWA CSP - outbound` with the preCondition `EOMT OWA SPA HTML shell - precondition` on `Default Web Site/owa` (its `web.config`), which adds `script-src-attr 'none'` to the `Content-Security-Policy` of OWA's HTML pages. It asks first, follows Dry run, saves `logs\Rollback-OwaCsp_<time>.ps1` before writing, and reads each server again afterwards. Servers without the IIS URL Rewrite module are skipped. It works at once, without a restart. Try it on one server first and check that OWA opens.
+
+The check changes nothing. The mitigation breaks OWA Print Calendar, may hide inline images, can make the OWACalendar.Proxy health set alert and published calendars return error 500, and doesn't protect Internet Explorer or Edge IE mode. Remove it once Microsoft's security update is installed.
 
 **Fix TLS settings...** sets only the values the check reports as **FAIL**, on the selected servers, using the values in Microsoft's [Exchange Server TLS configuration best practices](https://learn.microsoft.com/en-us/exchange/plan-and-deploy/post-installation-tasks/security-best-practices/exchange-tls-configuration):
 - TLS 1.2 disabled: `Enabled` = 1 and `DisabledByDefault` = 0 under `SCHANNEL\Protocols\TLS 1.2\Server` or `\Client`;
@@ -731,6 +742,7 @@ The full notes are on the [releases page](https://github.com/LoneRiderOH/exchang
 
 | Version | Changes |
 |---|---|
+| **1.3.0** | Server security check: detects whether each server has Microsoft's mitigation for the exploited OWA zero-day **CVE-2026-145693** (outbound rule adding `Content-Security-Policy` to OWA, any name, including the OWA `web.config`), and says what to do: URL Rewrite module, blocked or disabled EEMS, EOMT. New **Apply CVE-2026-145693 mitigation...** on tab 6: adds EOMT's own rule, also on servers EOMT skips (15.2.2562.45 or newer); asks first, Dry run, rollback script, no restart. |
 | **1.2.2** | **Fix TLS settings...** saves the old values before writing, so a server where the write or the check afterwards fails can still be rolled back (and is still in the restart list). The security check compares TLS protocols by their effective state, so a fixed server (`Enabled` = 1, `DisabledByDefault` = 0) no longer shows as *differs between servers*. The Dry run box is locked while an action runs. Servers that can't be read are named in a warning. |
 | **1.2.1** | Server security check: no more false *differs between servers* warnings for `PSComputerName` and `RunspaceId` (PowerShell remoting fields). New **Fix TLS settings...** on tab 6: sets the failing TLS 1.2 and .NET values (asks first, Dry run, rollback script, needs a restart). |
 | **1.2.0** | Tab 7 also links **existing AD users** (`Enable-RemoteMailbox`, optional move into scope) and **synced users never mail-enabled on-premises**, and supports **Entra Cloud Sync** (scope read with Graph, provision on demand). Verify now URL-encodes the anchor when it searches for a duplicate user. Buttons renamed: *Find mailboxes*, *Link selected...*, *Sync now...*. |

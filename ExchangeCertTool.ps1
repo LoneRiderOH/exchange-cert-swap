@@ -143,7 +143,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not $LogDirectory) { $LogDirectory = Join-Path $PSScriptRoot 'logs' }
 $script:ToolPath = $PSCommandPath   # the scheduled renewal task runs this file
-$script:ToolVersion = '1.2.2'       # must match the GitHub release tag (vX.Y.Z); the updater checks it
+$script:ToolVersion = '1.3.0'       # must match the GitHub release tag (vX.Y.Z); the updater checks it
 $script:UpdateRepo = 'LoneRiderOH/exchange-cert-swap'
 
 if ($PSVersionTable.PSEdition -eq 'Core') {
@@ -4389,6 +4389,160 @@ function Get-EpReport {
     , $rows.ToArray()
 }
 
+# OWA zero-day CVE-2026-145693 (XSS through a crafted e-mail, exploited; Exchange SE, 2016, 2019; no security update yet,
+# Dec 2026). Microsoft's mitigation is the one for CVE-2026-42897: an outbound IIS URL Rewrite rule that adds a
+# Content-Security-Policy header to OWA responses, applied by the Emergency Mitigation Service (EEMS) or by EOMT.
+# Detected by what the rule does, not by its name or the build: the names differ (EEMS vs EOMT), and on the November
+# 2026 SU EEMS was reported to skip it, and EOMT (v26.11.10) skips every server on 15.2.2562.45+ as "code fix applied" -
+# the fix for CVE-2026-42897, which does not cover this CVE. EOMT's rule: 'EOMT OWA CSP - outbound' in the OWA web.config,
+# serverVariable RESPONSE_Content_Security_Policy, value "{R:1}; script-src-attr 'none'", for text/html OWA pages.
+$script:OwaCve = 'CVE-2026-145693'
+$script:OwaCveSideEffects = 'Known side effects until Microsoft''s fix: OWA Print Calendar fails, inline images may not show, the OWACalendar.Proxy health set may alert, published calendars may return error 500. Internet Explorer and Edge IE mode are not protected (no CSP).'
+
+# applicationHost.config and the OWA web.config files (front end and back end), as text.
+function Get-ServerOwaConfigs {
+    param([Parameter(Mandatory)][string]$Server)
+    Invoke-Command -ComputerName (Get-ServerFqdn $Server) -ErrorAction Stop -ScriptBlock {
+        $files = @("$env:windir\System32\inetsrv\config\applicationHost.config")
+        if ($env:ExchangeInstallPath) { $files += 'FrontEnd\HttpProxy\owa\web.config', 'ClientAccess\Owa\web.config' | ForEach-Object { Join-Path $env:ExchangeInstallPath $_ } }
+        foreach ($f in $files) { if (Test-Path -LiteralPath $f) { [pscustomobject]@{ File = $f; Xml = [IO.File]::ReadAllText($f) } } }
+    } | Select-Object File, Xml
+}
+
+# Outbound rewrite rules that set the Content-Security-Policy response header and reach OWA.
+function Get-OwaCspRules {
+    param([object[]]$Configs)
+    foreach ($c in $Configs) {
+        foreach ($r in @(([xml]$c.Xml).SelectNodes('//outboundRules/rule'))) {
+            if ("$($r.match.serverVariable)" -notmatch 'Content[-_]Security[-_]Policy') { continue }   # EOMT/EEMS: RESPONSE_Content_Security_Policy
+            $loc = $r.SelectSingleNode('ancestor::location')
+            $path = if ($loc) { "$($loc.path)" } else { '' }
+            if ($path -and $path -notmatch '^Default Web Site(/owa)?/?$') { continue }   # another site or virtual directory
+            [pscustomobject]@{ Name = "$($r.name)"; Where = $(if ($path) { $path } else { $c.File }); Enabled = "$($r.enabled)" -ne 'false' }
+        }
+    }
+}
+
+# CSP rules reaching OWA and whether the IIS URL Rewrite module is installed, on one server.
+function Get-OwaCveState {
+    param([Parameter(Mandatory)][string]$Server)
+    $cfg = @(Get-ServerOwaConfigs -Server $Server)
+    $ah = @($cfg | Where-Object { $_.File -like '*applicationHost.config' })[0]
+    [pscustomobject]@{ Rules = @(Get-OwaCspRules $cfg); Rewrite = [bool]($ah -and ([xml]$ah.Xml).SelectSingleNode("//globalModules/add[@name='RewriteModule']")) }
+}
+
+function Get-OwaCveReport {
+    param([string[]]$Servers)
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($s in $Servers) {
+        try { $st = Get-OwaCveState -Server $s; $rules = $st.Rules; $rewrite = $st.Rewrite }
+        catch { $rows.Add([pscustomobject]@{ Server = $s; Status = 'WARN'; Check = $script:OwaCve; Detail = "Could not read the IIS configuration (PowerShell remoting): $($_.Exception.Message)" }); continue }
+        $on = @($rules | Where-Object Enabled)
+        $ex = @(Get-ExchangeServer -Identity $s -ErrorAction SilentlyContinue | Where-Object { "$($_.Name)" -eq $s })[0]
+        $blocked = @($ex.MitigationsBlocked | ForEach-Object { "$_" } | Where-Object { $_ -match '^M2(\.|$)' })
+        $old = if ("$($script:State.Servers[$s].Version)" -match '15\.1 ') { ' Exchange 2016 is out of support: no security update will come, keep the mitigation.' } else { '' }
+        if ($on) {
+            $rows.Add([pscustomobject]@{ Server = $s; Status = 'OK'; Check = $script:OwaCve; Detail = "mitigated: outbound rule $(($on | ForEach-Object { "'$($_.Name)' ($($_.Where))" }) -join ', ') adds Content-Security-Policy to OWA.$old" })
+            continue
+        }
+        $fix = @()
+        if (-not $rewrite) { $fix += 'Install the IIS URL Rewrite module first - the mitigation needs it.' }
+        $fix += "`"Apply $($script:OwaCve) mitigation...`" adds the same rule as EOMT (asks first, rollback script)."
+        if ($blocked) { $fix += "EEMS mitigation blocked ($($blocked -join ', ')): Set-ExchangeServer -Identity $s -MitigationsBlocked @{Remove='$($blocked -join "','")'}." }
+        if ($ex -and "$($ex.MitigationsEnabled)" -eq 'False') { $fix += "EEMS is off: Set-ExchangeServer -Identity $s -MitigationsEnabled `$true (needs a June 2026 build or newer and HTTPS to officeclient.microsoft.com)." }
+        $fix += 'Or EOMT (https://aka.ms/UnifiedEOMT): .\EOMT.ps1 -CVE "CVE-2026-42897" - Microsoft: same mitigation as the May CVE, EOMT does not know the new ID. EOMT skips every server on 15.2.2562.45 (July 2026 SU) or newer with "Code fix applied" - that server is still NOT protected against this CVE.'
+        $rows.Add([pscustomobject]@{ Server = $s; Status = 'FAIL'; Check = $script:OwaCve; Detail = "NOT mitigated: no$(if ($rules) { ' enabled' }) outbound URL Rewrite rule adds Content-Security-Policy to OWA. The OWA XSS zero-day is exploited and has no security update yet.$old $($fix -join ' ')" })
+    }
+    , $rows.ToArray()
+}
+
+# EOMT's rule for CVE-2026-42897 with EOMT's names, so EOMT and EEMS recognise it (microsoft/CSS-Exchange,
+# Security/src/EOMT/Mitigations/CVE-2026-42897.ps1). Written to the OWA virtual directory's web.config.
+$script:OwaCspRuleName = 'EOMT OWA CSP - outbound'
+$script:OwaCspPreCondition = 'EOMT OWA SPA HTML shell - precondition'
+$script:OwaSitePath = 'IIS:\Sites\Default Web Site\owa'
+
+function Add-ServerOwaCspRule {
+    param([Parameter(Mandatory)][string]$Server)
+    Invoke-Command -ComputerName (Get-ServerFqdn $Server) -ErrorAction Stop -ArgumentList $script:OwaSitePath, $script:OwaCspRuleName, $script:OwaCspPreCondition -ScriptBlock {
+        param($site, $rn, $pc)
+        $ErrorActionPreference = 'Stop'
+        Import-Module WebAdministration
+        $root = 'system.webServer/rewrite/outboundRules'
+        # A rule or preCondition with these names that did not count as the mitigation (disabled, half-written): replace it.
+        if (Get-WebConfiguration -PSPath $site -Filter "$root/rule[@name='$rn']") { Remove-WebConfigurationProperty -PSPath $site -Filter $root -Name '.' -AtElement @{ name = $rn } }
+        if (Get-WebConfiguration -PSPath $site -Filter "$root/preConditions/preCondition[@name='$pc']") { Remove-WebConfigurationProperty -PSPath $site -Filter "$root/preConditions" -Name '.' -AtElement @{ name = $pc } }
+        Add-WebConfigurationProperty -PSPath $site -Filter "$root/preConditions" -Name '.' -Value @{ name = $pc; logicalGrouping = 'MatchAll'; patternSyntax = 'ECMAScript' }
+        Add-WebConfigurationProperty -PSPath $site -Filter "$root/preConditions/preCondition[@name='$pc']" -Name '.' -Value @{ input = '{RESPONSE_CONTENT_TYPE}'; pattern = '^text/html' }
+        Add-WebConfigurationProperty -PSPath $site -Filter "$root/preConditions/preCondition[@name='$pc']" -Name '.' -Value @{ input = '{REQUEST_URI}'; pattern = '^/owa/?($|\?|default\.aspx|projection\.aspx|readingPane\.aspx|popout\.aspx)' }
+        Add-WebConfigurationProperty -PSPath $site -Filter $root -Name '.' -Value @{ name = $rn; preCondition = $pc; patternSyntax = 'ECMAScript'; stopProcessing = 'False' }
+        $f = "$root/rule[@name='$rn']"
+        Set-WebConfigurationProperty -PSPath $site -Filter "$f/match" -Name serverVariable -Value 'RESPONSE_Content_Security_Policy'
+        Set-WebConfigurationProperty -PSPath $site -Filter "$f/match" -Name pattern -Value '(.*)'
+        Set-WebConfigurationProperty -PSPath $site -Filter "$f/action" -Name type -Value 'Rewrite'
+        Set-WebConfigurationProperty -PSPath $site -Filter "$f/action" -Name value -Value "{R:1}; script-src-attr 'none'"
+    }
+}
+
+function Get-OwaCspRollbackLine {
+    param([string]$Server)
+    $rm = "Remove-WebConfigurationProperty -PSPath '$($script:OwaSitePath)' -Name '.' -ErrorAction SilentlyContinue"
+    "Invoke-Command -ComputerName '$(Get-ServerFqdn $Server)' -ScriptBlock { Import-Module WebAdministration; $rm -Filter 'system.webServer/rewrite/outboundRules' -AtElement @{ name = '$($script:OwaCspRuleName)' }; $rm -Filter 'system.webServer/rewrite/outboundRules/preConditions' -AtElement @{ name = '$($script:OwaCspPreCondition)' } }"
+}
+
+# Tab 6 "Apply CVE-2026-145693 mitigation...": on the selected servers that don't have it. No restart needed.
+function Invoke-OwaCveMitigation {
+    Assert-Exchange
+    $servers = @(Get-SelectedServers)
+    if (-not $servers) { throw 'Select at least one server on tab 1.' }
+    $title = "$($script:OwaCve) mitigation"
+    Write-Log "Reading the OWA configuration on $($servers -join ', ')..."
+    $todo = @(); $skip = @()
+    foreach ($s in $servers) {
+        try { $st = Get-OwaCveState -Server $s }
+        catch { $skip += "${s}: could not read the IIS configuration (PowerShell remoting): $($_.Exception.Message)"; continue }
+        if (@($st.Rules | Where-Object Enabled)) { Write-Log "${s}: already mitigated." OK; continue }
+        if (-not $st.Rewrite) { $skip += "${s}: the IIS URL Rewrite module is not installed - install it first (https://www.iis.net/downloads/microsoft/url-rewrite)."; continue }
+        $todo += $s
+    }
+    foreach ($x in $skip) { Write-Log $x WARN }
+    if (-not $todo) {
+        $m = if ($skip) { "Nothing applied.`n`n$($skip -join "`n")" } else { "All selected servers already have the $($script:OwaCve) mitigation - nothing to do." }
+        Show-InfoBox $m $title $(if ($skip) { 'Warning' } else { 'Information' }); return
+    }
+    $msg = "Apply Microsoft's mitigation for $($script:OwaCve) on $($todo -join ', ')?`n`n" +
+    "It is the rule EOMT creates for CVE-2026-42897 (Microsoft: the same mitigation): outbound URL Rewrite rule '$($script:OwaCspRuleName)' on Default Web Site/owa adds ""script-src-attr 'none'"" to the Content-Security-Policy of OWA's HTML pages. It works at once, without a restart.`n`n" +
+    "$($script:OwaCveSideEffects)`n`nA rollback script is saved in the logs folder. Remove the mitigation once Microsoft's security update is installed."
+    if ($skip) { $msg = "Skipped:`n$($skip -join "`n")`n`n$msg" }
+    if (Test-DryRun) { $msg += "`n`n(DRY RUN - nothing will be changed)" }
+    if (-not (Confirm-Action $msg $title)) { Write-Log 'Cancelled.' WARN; return }
+    $rb = New-Object System.Collections.Generic.List[string]
+    $rb.Add("# Rollback of the $title ($(Get-Date -Format s)). Run as administrator.")
+    $done = @(); $fail = 0
+    foreach ($s in $todo) {
+        try {
+            Invoke-Step "${s}: add outbound rule '$($script:OwaCspRuleName)' (Content-Security-Policy script-src-attr 'none') to Default Web Site/owa" {
+                $rb.Add((Get-OwaCspRollbackLine $s))   # before writing: a write that fails half-way has still changed the server
+                Add-ServerOwaCspRule -Server $s
+            }
+        }
+        catch { $fail++; Write-Log "${s}: $($_.Exception.Message) - it may be partly changed; the rollback script removes it." ERROR; continue }
+        if (Test-DryRun) { continue }
+        $done += $s
+        try { if (-not @((Get-OwaCveState -Server $s).Rules | Where-Object Enabled)) { throw 'the rule is not found after writing' } }
+        catch { $fail++; Write-Log "${s}: written, but not verified: $($_.Exception.Message)" ERROR }
+    }
+    if (Test-DryRun) { return }
+    if ($rb.Count -gt 1) {
+        $rbFile = Join-Path (Split-Path $script:LogFile) ('Rollback-OwaCsp_{0:yyyyMMdd_HHmmss}.ps1' -f (Get-Date))
+        Set-Content -LiteralPath $rbFile -Value $rb -Encoding UTF8; Write-Log "Rollback script: $rbFile" CMD
+    }
+    $m = "${title}: $($done.Count) server(s) changed$(if ($fail) { ", $fail error(s) (see the log)" })." + $(if ($skip) { " Skipped: $(($skip | ForEach-Object { ($_ -split ':')[0] }) -join ', ')." }) + ' Check that OWA opens, then run "Check TLS and Extended Protection" again.'
+    $warn = $fail -or $skip
+    Write-Log $m $(if ($warn) { 'WARN' } else { 'OK' })
+    Show-InfoBox $m $title $(if ($warn) { 'Warning' } else { 'Information' })
+}
+
 function Write-CheckRows {
     param([object[]]$Rows, [string]$Title)
     $bad = @($Rows | Where-Object { $_.Status -in 'FAIL', 'WARN' })
@@ -4407,10 +4561,12 @@ function Invoke-SecurityCheck {
     $eps = @($script:ui.ReportEndpointsBox.Text -split '[,;\s]+' | Where-Object { $_ }) + @($script:ui.ExtraEndpointsBox.Text -split '[,;\s]+' | Where-Object { $_ }) | Select-Object -Unique
     $ep = Get-EpReport -Servers $servers -Endpoints $eps
     $b2 = @(Write-CheckRows -Rows $ep -Title 'Extended Protection')
-    $bad = @($b1) + @($b2)
-    $txt = if ($bad) { (($bad | Select-Object -First 15 | ForEach-Object { "$($_.Status) $($_.Server) $($_.Check): $($_.Detail)" }) -join "`n`n") } else { 'TLS settings and Extended Protection look fine on all selected servers.' }
+    $b3 = @(Write-CheckRows -Rows (Get-OwaCveReport -Servers $servers) -Title "OWA $($script:OwaCve)")
+    $bad = @($b3) + @($b1) + @($b2)
+    $txt = if ($bad) { (($bad | Select-Object -First 15 | ForEach-Object { "$($_.Status) $($_.Server) $($_.Check): $($_.Detail)" }) -join "`n`n") } else { "TLS settings, Extended Protection and the $($script:OwaCve) mitigation look fine on all selected servers." }
     $fixable = @($b1 | Where-Object { $_.Status -eq 'FAIL' -and $_.Check -match '^(TLS 1\.2 |\.NET )' })
     $hint = if ($fixable) { "`n`n""Fix TLS settings..."" can set the failing TLS 1.2 and .NET values (asks first, then needs a restart)." } else { '' }
+    if (@($b3 | Where-Object Status -eq 'FAIL')) { $hint += "`n`n`"Apply $($script:OwaCve) mitigation...`" can add it (asks first). $($script:OwaCveSideEffects)" }
     Show-InfoBox "$txt$hint`n`nAll results are in the log. Nothing was changed. For a full review, use ""Run Health Checker""." 'Server security check' $(if ($bad) { 'Warning' } else { 'Information' })
 }
 
@@ -6418,10 +6574,11 @@ function Invoke-UnattendedRenewal {
             </GroupBox>
             <GroupBox Header="Server security" Padding="6" Margin="0,0,0,8">
               <StackPanel>
-                <TextBlock TextWrapping="Wrap" Text="TLS 1.0/1.1/1.2 and the .NET strong-crypto settings on each selected server, compared across servers; Extended Protection, SSL offloading and whether load balancers (extra endpoints above and on tab 4) serve the Exchange certificate."/>
+                <TextBlock TextWrapping="Wrap" Text="TLS 1.0/1.1/1.2 and the .NET strong-crypto settings on each selected server, compared across servers; Extended Protection, SSL offloading and whether load balancers (extra endpoints above and on tab 4) serve the Exchange certificate; the mitigation for the OWA zero-day CVE-2026-145693."/>
                 <WrapPanel Margin="0,6,0,0">
-                  <Button x:Name="SecurityCheckButton" Content="Check TLS and Extended Protection" Margin="0,0,8,0"/>
+                  <Button x:Name="SecurityCheckButton" Content="Check TLS and Extended Protection" Margin="0,0,8,0" ToolTip="Read-only. Also checks that each server has Microsoft's CVE-2026-145693 mitigation (outbound rule adding Content-Security-Policy to OWA) and says how to apply it."/>
                   <Button x:Name="TlsFixButton" Content="Fix TLS settings..." Margin="0,0,8,0" ToolTip="Sets only the failing required values on the selected servers: TLS 1.2 enabled, .NET 4.x SystemDefaultTlsVersions and SchUseStrongCrypto = 1. Never touches TLS 1.0/1.1. Needs a restart; saves a rollback script."/>
+                  <Button x:Name="OwaCveFixButton" Content="Apply CVE-2026-145693 mitigation..." Margin="0,0,8,0" ToolTip="Adds Microsoft's OWA mitigation (the rule EOMT creates for CVE-2026-42897) on the selected servers that don't have it - also where EOMT skips the server. Asks first, follows Dry run, saves a rollback script. No restart."/>
                   <Button x:Name="HealthCheckerButton" Content="Run Health Checker..." ToolTip="Microsoft's HealthChecker.ps1 (signature-checked) in a new Exchange Management Shell window; read-only; opens its HTML report."/>
                 </WrapPanel>
               </StackPanel>
@@ -6532,7 +6689,7 @@ function New-MainWindow {
 }
 
 $script:ActionButtons = 'ReloadServersButton', 'RefreshButton', 'BrowseButton', 'ValidateButton', 'LoadAcmeButton', 'UseInstalledButton', 'RefreshInstalledButton', 'ImportButton', 'EnableButton', 'ConnectorPreviewButton', 'ConnectorUpdateButton', 'VerifyButton', 'LoadOldButton', 'RemoveButton',
-'AuthRenewButton', 'CsrCreateButton', 'CsrCompleteButton', 'RollbackButton', 'EdgePackageButton', 'HaproxyPackageButton', 'AuthUploadButton', 'HybridAppCheckButton', 'HybridAppSetupButton', 'ReportRunButton', 'ReportTaskButton', 'UpdateCheckButton', 'UrlCheckButton', 'UrlFixButton', 'SecurityCheckButton', 'TlsFixButton', 'HealthCheckerButton', 'AsaCheckButton', 'AsaRollButton', 'MailSecCheckButton', 'DanePublishButton', 'DaneCleanupButton', 'MtaStsCreateButton', 'GraphCheckButton', 'GraphEnableButton', 'FreeBusyButton', 'CloudFindButton', 'CloudLinkButton', 'CloudSyncButton', 'CloudVerifyButton', 'ExoCheckButton', 'ExoUpdateButton', 'LeTaskCreateButton', 'LeTaskTestButton', 'RestartButton',
+'AuthRenewButton', 'CsrCreateButton', 'CsrCompleteButton', 'RollbackButton', 'EdgePackageButton', 'HaproxyPackageButton', 'AuthUploadButton', 'HybridAppCheckButton', 'HybridAppSetupButton', 'ReportRunButton', 'ReportTaskButton', 'UpdateCheckButton', 'UrlCheckButton', 'UrlFixButton', 'SecurityCheckButton', 'TlsFixButton', 'OwaCveFixButton', 'HealthCheckerButton', 'AsaCheckButton', 'AsaRollButton', 'MailSecCheckButton', 'DanePublishButton', 'DaneCleanupButton', 'MtaStsCreateButton', 'GraphCheckButton', 'GraphEnableButton', 'FreeBusyButton', 'CloudFindButton', 'CloudLinkButton', 'CloudSyncButton', 'CloudVerifyButton', 'ExoCheckButton', 'ExoUpdateButton', 'LeTaskCreateButton', 'LeTaskTestButton', 'RestartButton',
 'LeInstallModuleButton', 'LeRecheckModuleButton', 'LeZeroSslEabButton', 'LeCfTestButton', 'LeFillCertButton', 'LeFillNamesButton', 'LePluginParamsButton', 'LeTestHttpButton', 'LeRequestButton', 'LeCheckDnsButton', 'LeContinueButton', 'LeCleanupButton',
 'DryRunCheck'   # locked too: actions read Dry run at every step, and Write-Log lets the window take clicks mid-action
 
@@ -6599,6 +6756,7 @@ function Register-UiEvents {
     $ui.UrlFixButton.Add_Click({ Invoke-UiAction 'Fix URLs' { Invoke-UrlFix } })
     $ui.SecurityCheckButton.Add_Click({ Invoke-UiAction 'Server security check' { Invoke-SecurityCheck } })
     $ui.TlsFixButton.Add_Click({ Invoke-UiAction 'Fix TLS settings' { Invoke-TlsFix } })
+    $ui.OwaCveFixButton.Add_Click({ Invoke-UiAction 'CVE-2026-145693 mitigation' { Invoke-OwaCveMitigation } })
     $ui.HealthCheckerButton.Add_Click({ Invoke-UiAction 'Health Checker' { Start-HealthChecker } })
     $ui.AsaCheckButton.Add_Click({ Invoke-UiAction 'Check ASA' { Invoke-AsaCheck } })
     $ui.AsaRollButton.Add_Click({ Invoke-UiAction 'Roll ASA credential' { Invoke-AsaRoll } })

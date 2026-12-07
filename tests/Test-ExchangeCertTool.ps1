@@ -1165,9 +1165,44 @@ Assert-That 'Extended Protection: SSL offloading with EP -> FAIL; load balancer 
 $global:Oa.EX01.SSLOffloading = $false; $global:Ep.EX02 = @([pscustomobject]@{ Path = 'Default Web Site/EWS'; TokenChecking = 'None' })
 $rows = Get-EpReport -Servers @('EX01', 'EX02') -Endpoints @()
 Assert-That 'Extended Protection: on for EX01, off for EX02 -> WARN' (@($rows | Where-Object { $_.Server -eq '(all)' -and $_.Status -eq 'WARN' -and $_.Detail -match 'ON on EX01, OFF on EX02' }).Count -eq 1)
+# CVE-2026-145693: the OWA CSP outbound rule, found by what it does (any name), only where it reaches OWA
+$ahOk = "<configuration><system.webServer><globalModules><add name='RewriteModule' image='rewrite.dll'/></globalModules></system.webServer><location path='Default Web Site/owa'><system.webServer><rewrite><outboundRules><rule name='EEMS M2.1 OWA CSP'><match serverVariable='RESPONSE_Content_Security_Policy' pattern='(.*)'/><action type='Rewrite' value=""{R:1}; script-src-attr 'none'""/></rule></outboundRules></rewrite></system.webServer></location></configuration>"
+$ahEcp = "<configuration><location path='Default Web Site/ecp'><system.webServer><rewrite><outboundRules><rule name='CSP'><match serverVariable='RESPONSE_Content-Security-Policy'/></rule></outboundRules></rewrite></system.webServer></location></configuration>"
+$global:OwaCfg = @{ EX01 = @([pscustomobject]@{ File = 'C:\Windows\System32\inetsrv\config\applicationHost.config'; Xml = $ahOk })
+                    EX02 = @([pscustomobject]@{ File = 'C:\Windows\System32\inetsrv\config\applicationHost.config'; Xml = $ahEcp }, [pscustomobject]@{ File = 'C:\Exchange\FrontEnd\HttpProxy\owa\web.config'; Xml = "<configuration><system.webServer><rewrite><outboundRules><rule name='EOMT OWA CSP - outbound' enabled='false'><match serverVariable='RESPONSE_Content-Security-Policy'/></rule></outboundRules></rewrite></system.webServer></configuration>" }) }
+function Get-ServerOwaConfigs { param($Server) $global:OwaCfg[$Server] }
+$gesMock = ${function:global:Get-ExchangeServer}
+function global:Get-ExchangeServer { 'EX01', 'EX02' | ForEach-Object { [pscustomobject]@{ Name = $_; Fqdn = "$($_.ToLower()).contoso.local"; ServerRole = 'Mailbox'; AdminDisplayVersion = 'Version 15.2 (Build 1544.4)'; MitigationsEnabled = $true; MitigationsBlocked = $(if ($_ -eq 'EX02') { @('M2', 'M2.1.0', 'M1') } else { @() }) } } }
+$rows = Get-OwaCveReport -Servers @('EX01', 'EX02')
+$ex2 = "$(@($rows | Where-Object Server -eq 'EX02').Detail)"
+Assert-That 'CVE-2026-145693: EEMS CSP rule on Default Web Site/owa -> OK; rule only on /ecp or disabled -> FAIL with URL Rewrite missing, unblock of M2 only, EOMT command' (@($rows | Where-Object { $_.Server -eq 'EX01' -and $_.Status -eq 'OK' -and $_.Detail -match "'EEMS M2\.1 OWA CSP' \(Default Web Site/owa\)" }).Count -eq 1 -and @($rows | Where-Object { $_.Server -eq 'EX02' -and $_.Status -eq 'FAIL' }).Count -eq 1 -and $ex2 -match 'no enabled outbound' -and $ex2 -match 'URL Rewrite module' -and $ex2 -match "MitigationsBlocked @\{Remove='M2','M2\.1\.0'\}" -and $ex2 -match 'EOMT\.ps1 -CVE "CVE-2026-42897"')
 $global:Shown = $null; $script:ui.ExtraEndpointsBox.Text = ''; $script:ui.ReportEndpointsBox.Text = ''
 Invoke-SecurityCheck
+Assert-That 'Server security check: CVE-2026-145693 FAIL listed first, with the side effects of the mitigation' ($global:Shown.Message -match '^FAIL EX02 CVE-2026-145693' -and $global:Shown.Message -match 'Print Calendar')
+Set-Item function:global:Get-ExchangeServer $gesMock
 Assert-That 'Server security check: summary shown with the problems and points to Fix TLS settings' ($global:Shown.Title -eq 'Server security check' -and $global:Shown.Icon -eq 'Warning' -and $global:Shown.Message -match 'TLS 1\.2 Client' -and $global:Shown.Message -match 'Fix TLS settings\.\.\.')
+# Apply CVE-2026-145693 mitigation: EX01 already mitigated -> skipped; EX02 gets EOMT's rule
+$ahRw = "<configuration><system.webServer><globalModules><add name='RewriteModule' image='rewrite.dll'/></globalModules></system.webServer></configuration>"
+$owaRule = "<configuration><system.webServer><rewrite><outboundRules><rule name='EOMT OWA CSP - outbound' preCondition='EOMT OWA SPA HTML shell - precondition'><match serverVariable='RESPONSE_Content_Security_Policy' pattern='(.*)'/><action type='Rewrite' value=""{R:1}; script-src-attr 'none'""/></rule></outboundRules></rewrite></system.webServer></configuration>"
+$global:OwaCfg.EX02 = @([pscustomobject]@{ File = 'C:\Windows\System32\inetsrv\config\applicationHost.config'; Xml = $ahRw })
+$global:OwaWrites = @()
+function Add-ServerOwaCspRule { param($Server) $global:OwaWrites += $Server; $global:OwaCfg[$Server] = @($global:OwaCfg[$Server]) + [pscustomobject]@{ File = 'C:\Exchange\FrontEnd\HttpProxy\owa\web.config'; Xml = $owaRule } }
+$global:Shown = $null; $script:ui.DryRunCheck.IsChecked = $true; $mark = (& $logText).Length
+Invoke-OwaCveMitigation
+Assert-That 'CVE mitigation (dry run): EX02 planned, EX01 already mitigated, nothing written' ($global:OwaWrites.Count -eq 0 -and (& $logText).Substring($mark) -match "\[DRY RUN\] EX02: add outbound rule 'EOMT OWA CSP - outbound'" -and (& $logText).Substring($mark) -match 'EX01: already mitigated')
+$script:ui.DryRunCheck.IsChecked = $false; $mark = (& $logText).Length
+Invoke-OwaCveMitigation
+$log = (& $logText).Substring($mark)
+$rbt = if ($log -match 'Rollback script: (.+?Rollback-OwaCsp_\d+_\d+\.ps1)') { Get-Content -LiteralPath $Matches[1] -Raw }
+Assert-That 'CVE mitigation (live): only EX02 written and verified, rollback removes the rule and the preCondition on EX02' ($global:OwaWrites -join ',' -eq 'EX02' -and $global:Shown.Icon -eq 'Information' -and $global:Shown.Message -match '1 server\(s\) changed' -and $rbt -match "ex02\.contoso\.local" -and $rbt -match "AtElement @\{ name = 'EOMT OWA CSP - outbound' \}" -and $rbt -match "AtElement @\{ name = 'EOMT OWA SPA HTML shell - precondition' \}")
+$global:OwaWrites = @()
+Invoke-OwaCveMitigation
+Assert-That 'CVE mitigation: all mitigated -> nothing written, says so' ($global:OwaWrites.Count -eq 0 -and $global:Shown.Message -match 'nothing to do')
+$global:OwaCfg.EX02 = @([pscustomobject]@{ File = 'C:\Windows\System32\inetsrv\config\applicationHost.config'; Xml = '<configuration/>' })
+Invoke-OwaCveMitigation
+Assert-That 'CVE mitigation: no URL Rewrite module -> skipped with a warning, nothing written' ($global:OwaWrites.Count -eq 0 -and $global:Shown.Icon -eq 'Warning' -and $global:Shown.Message -match 'EX02: the IIS URL Rewrite module is not installed')
+$script:ui.DryRunCheck.IsChecked = $true
+Remove-Item function:Add-ServerOwaCspRule
 
 $global:Asa = @{ EX01 = 'Latest: 11/1/2026 10:00:00 AM, CONTOSO\EXASA$'; EX02 = '' }
 function global:Get-ClientAccessService { [CmdletBinding()] param($Identity, [switch]$IncludeAlternateServiceAccountCredentialStatus) [pscustomobject]@{ AutoDiscoverServiceInternalUri = 'https://autodiscover.contoso.com/Autodiscover/Autodiscover.xml'; AlternateServiceAccountConfiguration = $global:Asa["$Identity"] } }
