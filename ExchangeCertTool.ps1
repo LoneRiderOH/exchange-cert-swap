@@ -143,7 +143,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not $LogDirectory) { $LogDirectory = Join-Path $PSScriptRoot 'logs' }
 $script:ToolPath = $PSCommandPath   # the scheduled renewal task runs this file
-$script:ToolVersion = '1.3.0'       # must match the GitHub release tag (vX.Y.Z); the updater checks it
+$script:ToolVersion = '1.3.1'       # must match the GitHub release tag (vX.Y.Z); the updater checks it
 $script:UpdateRepo = 'LoneRiderOH/exchange-cert-swap'
 
 if ($PSVersionTable.PSEdition -eq 'Core') {
@@ -3181,9 +3181,17 @@ function Test-CloudflareSetup {
 }
 
 function Save-CfToken {
-    if (-not $script:ui.LeCfRememberCheck.IsChecked) {
+    if (-not $script:ui.LeCfRememberCheck.IsChecked -or -not $script:ui.LeCfTokenBox.Password) {
         if (Test-Path -LiteralPath $script:CfTokenFile) { Remove-Item -LiteralPath $script:CfTokenFile -Force; Write-Log 'Removed the saved Cloudflare token.' }
         return
+    }
+    if (Test-Path -LiteralPath $script:CfTokenFile) {
+        # Already saved? (called on every focus change and at close - keep the log quiet)
+        try {
+            $saved = (Get-Content -LiteralPath $script:CfTokenFile -Raw).Trim() | ConvertTo-SecureString
+            if ((New-Object System.Net.NetworkCredential('', $saved)).Password -ceq $script:ui.LeCfTokenBox.Password) { return }
+        }
+        catch { }   # unreadable (another user's file): overwrite it below
     }
     $dir = Split-Path $script:CfTokenFile
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
@@ -4543,6 +4551,63 @@ function Invoke-OwaCveMitigation {
     Show-InfoBox $m $title $(if ($warn) { 'Warning' } else { 'Information' })
 }
 
+function Remove-ServerOwaCspRule {
+    param([Parameter(Mandatory)][string]$Server)
+    Invoke-Command -ComputerName (Get-ServerFqdn $Server) -ErrorAction Stop -ArgumentList $script:OwaSitePath, $script:OwaCspRuleName, $script:OwaCspPreCondition -ScriptBlock {
+        param($site, $rn, $pc)
+        $ErrorActionPreference = 'Stop'
+        Import-Module WebAdministration
+        $root = 'system.webServer/rewrite/outboundRules'
+        if (Get-WebConfiguration -PSPath $site -Filter "$root/rule[@name='$rn']") { Remove-WebConfigurationProperty -PSPath $site -Filter $root -Name '.' -AtElement @{ name = $rn } }
+        if (Get-WebConfiguration -PSPath $site -Filter "$root/preConditions/preCondition[@name='$pc']") { Remove-WebConfigurationProperty -PSPath $site -Filter "$root/preConditions" -Name '.' -AtElement @{ name = $pc } }
+    }
+}
+
+# Tab 6 "Remove CVE-2026-145693 mitigation...": removes only the EOMT-named rule (from this tool or EOMT); other rules, such
+# as the Emergency Mitigation Service's, are left alone. Undo = "Apply ... mitigation..." again.
+function Invoke-OwaCveRevert {
+    Assert-Exchange
+    $servers = @(Get-SelectedServers)
+    if (-not $servers) { throw 'Select at least one server on tab 1.' }
+    $title = "Remove $($script:OwaCve) mitigation"
+    Write-Log "Reading the OWA configuration on $($servers -join ', ')..."
+    $todo = @(); $skip = @()
+    foreach ($s in $servers) {
+        try { $st = Get-OwaCveState -Server $s }
+        catch { $skip += "${s}: could not read the IIS configuration (PowerShell remoting): $($_.Exception.Message)"; continue }
+        if (@($st.Rules | Where-Object Name -eq $script:OwaCspRuleName)) { $todo += $s } else { Write-Log "${s}: no rule '$($script:OwaCspRuleName)' - nothing to remove." }
+    }
+    foreach ($x in $skip) { Write-Log $x WARN }
+    if (-not $todo) {
+        $m = "No selected server has the rule '$($script:OwaCspRuleName)' - nothing to remove.$(if ($skip) { "`n`n$($skip -join "`n")" })"
+        Show-InfoBox $m $title $(if ($skip) { 'Warning' } else { 'Information' }); return
+    }
+    $msg = "Remove the $($script:OwaCve) mitigation (rule '$($script:OwaCspRuleName)' on Default Web Site/owa) from $($todo -join ', ')?`n`n" +
+    "OWA is then VULNERABLE again to an exploited zero-day. Remove it only after Microsoft's security update is installed, or when the mitigation breaks OWA and you accept the risk.`n`n" +
+    "Other rules (for example the Emergency Mitigation Service's) are not touched. To undo, use ""Apply $($script:OwaCve) mitigation..."" again."
+    if ($skip) { $msg = "Skipped:`n$($skip -join "`n")`n`n$msg" }
+    if (Test-DryRun) { $msg += "`n`n(DRY RUN - nothing will be changed)" }
+    if (-not (Confirm-Action $msg $title)) { Write-Log 'Cancelled.' WARN; return }
+    $done = @(); $fail = 0; $still = @()
+    foreach ($s in $todo) {
+        try { Invoke-Step "${s}: remove outbound rule '$($script:OwaCspRuleName)' and its preCondition from Default Web Site/owa" { Remove-ServerOwaCspRule -Server $s } }
+        catch { $fail++; Write-Log "${s}: $($_.Exception.Message)" ERROR; continue }
+        if (Test-DryRun) { continue }
+        try {
+            $left = @((Get-OwaCveState -Server $s).Rules)
+            if (@($left | Where-Object Name -eq $script:OwaCspRuleName)) { throw 'the rule is still there after removing' }
+            $done += $s
+            $other = @($left | Where-Object Enabled)
+            if ($other) { $still += $s; Write-Log "${s}: still mitigated by $(($other | ForEach-Object { "'$($_.Name)'" }) -join ', ')." WARN }
+        }
+        catch { $fail++; Write-Log "${s}: removed, but not verified: $($_.Exception.Message)" ERROR }
+    }
+    if (Test-DryRun) { return }
+    $m = "${title}: removed on $($done.Count) server(s)$(if ($fail) { ", $fail error(s) (see the log)" })." + $(if ($still) { " Still mitigated by another rule: $($still -join ', ')." }) + $(if (@($done | Where-Object { $_ -notin $still })) { " OWA on $((@($done | Where-Object { $_ -notin $still })) -join ', ') is NOT protected against $($script:OwaCve) now." })
+    Write-Log $m WARN
+    Show-InfoBox $m $title 'Warning'
+}
+
 function Write-CheckRows {
     param([object[]]$Rows, [string]$Title)
     $bad = @($Rows | Where-Object { $_.Status -in 'FAIL', 'WARN' })
@@ -4566,7 +4631,13 @@ function Invoke-SecurityCheck {
     $txt = if ($bad) { (($bad | Select-Object -First 15 | ForEach-Object { "$($_.Status) $($_.Server) $($_.Check): $($_.Detail)" }) -join "`n`n") } else { "TLS settings, Extended Protection and the $($script:OwaCve) mitigation look fine on all selected servers." }
     $fixable = @($b1 | Where-Object { $_.Status -eq 'FAIL' -and $_.Check -match '^(TLS 1\.2 |\.NET )' })
     $hint = if ($fixable) { "`n`n""Fix TLS settings..."" can set the failing TLS 1.2 and .NET values (asks first, then needs a restart)." } else { '' }
-    if (@($b3 | Where-Object Status -eq 'FAIL')) { $hint += "`n`n`"Apply $($script:OwaCve) mitigation...`" can add it (asks first). $($script:OwaCveSideEffects)" }
+    $cveFail = @($b3 | Where-Object Status -eq 'FAIL' | ForEach-Object Server)
+    if ($cveFail -and -not $script:Unattended) {
+        # Offer the fix right here; Invoke-OwaCveMitigation shows the details and asks once more.
+        $q = "$txt$hint`n`n$($script:OwaCveSideEffects)`n`nNothing was changed so far. Apply the $($script:OwaCve) mitigation on $($cveFail -join ', ') now?"
+        if (Confirm-Action $q 'Server security check') { Invoke-OwaCveMitigation }
+        return
+    }
     Show-InfoBox "$txt$hint`n`nAll results are in the log. Nothing was changed. For a full review, use ""Run Health Checker""." 'Server security check' $(if ($bad) { 'Warning' } else { 'Information' })
 }
 
@@ -6579,6 +6650,7 @@ function Invoke-UnattendedRenewal {
                   <Button x:Name="SecurityCheckButton" Content="Check TLS and Extended Protection" Margin="0,0,8,0" ToolTip="Read-only. Also checks that each server has Microsoft's CVE-2026-145693 mitigation (outbound rule adding Content-Security-Policy to OWA) and says how to apply it."/>
                   <Button x:Name="TlsFixButton" Content="Fix TLS settings..." Margin="0,0,8,0" ToolTip="Sets only the failing required values on the selected servers: TLS 1.2 enabled, .NET 4.x SystemDefaultTlsVersions and SchUseStrongCrypto = 1. Never touches TLS 1.0/1.1. Needs a restart; saves a rollback script."/>
                   <Button x:Name="OwaCveFixButton" Content="Apply CVE-2026-145693 mitigation..." Margin="0,0,8,0" ToolTip="Adds Microsoft's OWA mitigation (the rule EOMT creates for CVE-2026-42897) on the selected servers that don't have it - also where EOMT skips the server. Asks first, follows Dry run, saves a rollback script. No restart."/>
+                  <Button x:Name="OwaCveRevertButton" Content="Remove CVE-2026-145693 mitigation..." Margin="0,0,8,0" ToolTip="Removes the mitigation rule this tool or EOMT added ('EOMT OWA CSP - outbound') from the selected servers - OWA is then vulnerable again. Use it after Microsoft's security update, or if the mitigation breaks OWA. Asks first, follows Dry run."/>
                   <Button x:Name="HealthCheckerButton" Content="Run Health Checker..." ToolTip="Microsoft's HealthChecker.ps1 (signature-checked) in a new Exchange Management Shell window; read-only; opens its HTML report."/>
                 </WrapPanel>
               </StackPanel>
@@ -6689,7 +6761,7 @@ function New-MainWindow {
 }
 
 $script:ActionButtons = 'ReloadServersButton', 'RefreshButton', 'BrowseButton', 'ValidateButton', 'LoadAcmeButton', 'UseInstalledButton', 'RefreshInstalledButton', 'ImportButton', 'EnableButton', 'ConnectorPreviewButton', 'ConnectorUpdateButton', 'VerifyButton', 'LoadOldButton', 'RemoveButton',
-'AuthRenewButton', 'CsrCreateButton', 'CsrCompleteButton', 'RollbackButton', 'EdgePackageButton', 'HaproxyPackageButton', 'AuthUploadButton', 'HybridAppCheckButton', 'HybridAppSetupButton', 'ReportRunButton', 'ReportTaskButton', 'UpdateCheckButton', 'UrlCheckButton', 'UrlFixButton', 'SecurityCheckButton', 'TlsFixButton', 'OwaCveFixButton', 'HealthCheckerButton', 'AsaCheckButton', 'AsaRollButton', 'MailSecCheckButton', 'DanePublishButton', 'DaneCleanupButton', 'MtaStsCreateButton', 'GraphCheckButton', 'GraphEnableButton', 'FreeBusyButton', 'CloudFindButton', 'CloudLinkButton', 'CloudSyncButton', 'CloudVerifyButton', 'ExoCheckButton', 'ExoUpdateButton', 'LeTaskCreateButton', 'LeTaskTestButton', 'RestartButton',
+'AuthRenewButton', 'CsrCreateButton', 'CsrCompleteButton', 'RollbackButton', 'EdgePackageButton', 'HaproxyPackageButton', 'AuthUploadButton', 'HybridAppCheckButton', 'HybridAppSetupButton', 'ReportRunButton', 'ReportTaskButton', 'UpdateCheckButton', 'UrlCheckButton', 'UrlFixButton', 'SecurityCheckButton', 'TlsFixButton', 'OwaCveFixButton', 'OwaCveRevertButton', 'HealthCheckerButton', 'AsaCheckButton', 'AsaRollButton', 'MailSecCheckButton', 'DanePublishButton', 'DaneCleanupButton', 'MtaStsCreateButton', 'GraphCheckButton', 'GraphEnableButton', 'FreeBusyButton', 'CloudFindButton', 'CloudLinkButton', 'CloudSyncButton', 'CloudVerifyButton', 'ExoCheckButton', 'ExoUpdateButton', 'LeTaskCreateButton', 'LeTaskTestButton', 'RestartButton',
 'LeInstallModuleButton', 'LeRecheckModuleButton', 'LeZeroSslEabButton', 'LeCfTestButton', 'LeFillCertButton', 'LeFillNamesButton', 'LePluginParamsButton', 'LeTestHttpButton', 'LeRequestButton', 'LeCheckDnsButton', 'LeContinueButton', 'LeCleanupButton',
 'DryRunCheck'   # locked too: actions read Dry run at every step, and Write-Log lets the window take clicks mid-action
 
@@ -6757,6 +6829,7 @@ function Register-UiEvents {
     $ui.SecurityCheckButton.Add_Click({ Invoke-UiAction 'Server security check' { Invoke-SecurityCheck } })
     $ui.TlsFixButton.Add_Click({ Invoke-UiAction 'Fix TLS settings' { Invoke-TlsFix } })
     $ui.OwaCveFixButton.Add_Click({ Invoke-UiAction 'CVE-2026-145693 mitigation' { Invoke-OwaCveMitigation } })
+    $ui.OwaCveRevertButton.Add_Click({ Invoke-UiAction 'Remove CVE-2026-145693 mitigation' { Invoke-OwaCveRevert } })
     $ui.HealthCheckerButton.Add_Click({ Invoke-UiAction 'Health Checker' { Start-HealthChecker } })
     $ui.AsaCheckButton.Add_Click({ Invoke-UiAction 'Check ASA' { Invoke-AsaCheck } })
     $ui.AsaRollButton.Add_Click({ Invoke-UiAction 'Roll ASA credential' { Invoke-AsaRoll } })
@@ -6813,6 +6886,12 @@ function Register-UiEvents {
     $ui.LeCfTestButton.Add_Click({ Invoke-UiAction 'Cloudflare test' { $script:ui.LeCfRadio.IsChecked = $true; [void](Test-CloudflareSetup) } })
     $ui.LeCfTokenBox.Add_PasswordChanged({ if ($script:ui.LeCfTokenBox.Password) { $script:ui.LeCfRadio.IsChecked = $true } })
     Restore-CfToken
+    # Save as soon as "Remember" is ticked or the token is edited, not only after a successful test or order: the tool
+    # restarts after a self-update, and a token that was never saved was lost then.
+    $ui.LeCfRememberCheck.Add_Checked({ Save-CfToken })
+    $ui.LeCfRememberCheck.Add_Unchecked({ Save-CfToken })
+    $ui.LeCfTokenBox.Add_LostFocus({ if ($script:ui.LeCfRememberCheck.IsChecked) { Save-CfToken } })
+    $script:Window.Add_Closing({ if ($script:ui.LeCfRememberCheck.IsChecked) { Save-CfToken } })
     $ui.LeRecheckModuleButton.Add_Click({ Invoke-UiAction 'Re-check Posh-ACME' { Update-LeModuleStatus } })
     $ui.LePluginParamsButton.Add_Click({ Invoke-UiAction 'Plugin parameters' { Show-LePluginParams } })
     $ui.LeTestHttpButton.Add_Click({ Invoke-UiAction 'HTTP-01 test' { Test-LeHttpSetup } })

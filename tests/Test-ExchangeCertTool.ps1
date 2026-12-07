@@ -1177,10 +1177,12 @@ $rows = Get-OwaCveReport -Servers @('EX01', 'EX02')
 $ex2 = "$(@($rows | Where-Object Server -eq 'EX02').Detail)"
 Assert-That 'CVE-2026-145693: EEMS CSP rule on Default Web Site/owa -> OK; rule only on /ecp or disabled -> FAIL with URL Rewrite missing, unblock of M2 only, EOMT command' (@($rows | Where-Object { $_.Server -eq 'EX01' -and $_.Status -eq 'OK' -and $_.Detail -match "'EEMS M2\.1 OWA CSP' \(Default Web Site/owa\)" }).Count -eq 1 -and @($rows | Where-Object { $_.Server -eq 'EX02' -and $_.Status -eq 'FAIL' }).Count -eq 1 -and $ex2 -match 'no enabled outbound' -and $ex2 -match 'URL Rewrite module' -and $ex2 -match "MitigationsBlocked @\{Remove='M2','M2\.1\.0'\}" -and $ex2 -match 'EOMT\.ps1 -CVE "CVE-2026-42897"')
 $global:Shown = $null; $script:ui.ExtraEndpointsBox.Text = ''; $script:ui.ReportEndpointsBox.Text = ''
-Invoke-SecurityCheck
-Assert-That 'Server security check: CVE-2026-145693 FAIL listed first, with the side effects of the mitigation' ($global:Shown.Message -match '^FAIL EX02 CVE-2026-145693' -and $global:Shown.Message -match 'Print Calendar')
+function Confirm-Action { param($Message, $Title) $global:AskedMsg = $Message; $global:Shown = @{ Message = $Message; Title = $Title; Icon = 'Warning' }; $false }
+$script:Unattended = $false; Invoke-SecurityCheck; $script:Unattended = $true   # the offer to apply is GUI-only
+Assert-That 'Server security check: CVE-2026-145693 FAIL listed first with the side effects, and offers to apply the mitigation' ($global:Shown.Message -match '^FAIL EX02 CVE-2026-145693' -and $global:Shown.Message -match 'Print Calendar' -and $global:AskedMsg -match 'Apply the CVE-2026-145693 mitigation on EX02 now\?')
 Set-Item function:global:Get-ExchangeServer $gesMock
 Assert-That 'Server security check: summary shown with the problems and points to Fix TLS settings' ($global:Shown.Title -eq 'Server security check' -and $global:Shown.Icon -eq 'Warning' -and $global:Shown.Message -match 'TLS 1\.2 Client' -and $global:Shown.Message -match 'Fix TLS settings\.\.\.')
+function Confirm-Action { param($Message, $Title) $global:AskedTitle = $Title; $true }
 # Apply CVE-2026-145693 mitigation: EX01 already mitigated -> skipped; EX02 gets EOMT's rule
 $ahRw = "<configuration><system.webServer><globalModules><add name='RewriteModule' image='rewrite.dll'/></globalModules></system.webServer></configuration>"
 $owaRule = "<configuration><system.webServer><rewrite><outboundRules><rule name='EOMT OWA CSP - outbound' preCondition='EOMT OWA SPA HTML shell - precondition'><match serverVariable='RESPONSE_Content_Security_Policy' pattern='(.*)'/><action type='Rewrite' value=""{R:1}; script-src-attr 'none'""/></rule></outboundRules></rewrite></system.webServer></configuration>"
@@ -1203,6 +1205,21 @@ Invoke-OwaCveMitigation
 Assert-That 'CVE mitigation: no URL Rewrite module -> skipped with a warning, nothing written' ($global:OwaWrites.Count -eq 0 -and $global:Shown.Icon -eq 'Warning' -and $global:Shown.Message -match 'EX02: the IIS URL Rewrite module is not installed')
 $script:ui.DryRunCheck.IsChecked = $true
 Remove-Item function:Add-ServerOwaCspRule
+# Remove CVE-2026-145693 mitigation: only the EOMT-named rule (EX02); EX01's EEMS rule is left alone
+$global:OwaCfg.EX02 = @([pscustomobject]@{ File = 'C:\Windows\System32\inetsrv\config\applicationHost.config'; Xml = $ahRw }, [pscustomobject]@{ File = 'C:\Exchange\FrontEnd\HttpProxy\owa\web.config'; Xml = $owaRule })
+$global:OwaRemoved = @()
+function Remove-ServerOwaCspRule { param($Server) $global:OwaRemoved += $Server; $global:OwaCfg[$Server] = @($global:OwaCfg[$Server] | Where-Object { $_.File -notlike '*owa\web.config' }) }
+$mark = (& $logText).Length
+Invoke-OwaCveRevert
+Assert-That 'Remove CVE mitigation (dry run): EX02 planned, EX01 (EEMS rule) not touched, nothing removed' ($global:OwaRemoved.Count -eq 0 -and (& $logText).Substring($mark) -match "\[DRY RUN\] EX02: remove outbound rule 'EOMT OWA CSP - outbound'" -and (& $logText).Substring($mark) -match "EX01: no rule 'EOMT OWA CSP - outbound'")
+$script:ui.DryRunCheck.IsChecked = $false
+Invoke-OwaCveRevert
+Assert-That 'Remove CVE mitigation (live): EX02 removed and verified, warns that OWA on EX02 is not protected' ($global:OwaRemoved -join ',' -eq 'EX02' -and $global:Shown.Icon -eq 'Warning' -and $global:Shown.Message -match 'removed on 1 server' -and $global:Shown.Message -match 'OWA on EX02 is NOT protected')
+$global:OwaRemoved = @()
+Invoke-OwaCveRevert
+Assert-That 'Remove CVE mitigation: no EOMT rule left -> nothing removed, says so' ($global:OwaRemoved.Count -eq 0 -and $global:Shown.Message -match 'nothing to remove')
+$script:ui.DryRunCheck.IsChecked = $true
+Remove-Item function:Remove-ServerOwaCspRule
 
 $global:Asa = @{ EX01 = 'Latest: 11/1/2026 10:00:00 AM, CONTOSO\EXASA$'; EX02 = '' }
 function global:Get-ClientAccessService { [CmdletBinding()] param($Identity, [switch]$IncludeAlternateServiceAccountCredentialStatus) [pscustomobject]@{ AutoDiscoverServiceInternalUri = 'https://autodiscover.contoso.com/Autodiscover/Autodiscover.xml'; AlternateServiceAccountConfiguration = $global:Asa["$Identity"] } }
@@ -1311,6 +1328,14 @@ $readme = Get-Content -LiteralPath (Join-Path $md.FullName 'README-DNS.txt') -Ra
 Assert-That 'MTA-STS files: policy per domain with CRLF, mode testing, MX lines (EOP as *.mail.protection.outlook.com), DNS records with TLS-RPT' ($polC -eq "version: STSv1`r`nmode: testing`r`nmx: mail.contoso.com`r`nmax_age: 86400`r`n" -and $polF -match 'mx: \*\.mail\.protection\.outlook\.com' -and $readme -match '_mta-sts\.contoso\.com\s+TXT\s+"v=STSv1; id=\d{14}"' -and $readme -match '_smtp\._tls\.fabrikam\.com\s+TXT\s+"v=TLSRPTv1; rua=mailto:tls-reports@contoso\.com"')
 $script:ui.LeCfTokenBox.Password = ''
 Remove-Item function:Invoke-CfApi, function:Get-MtaStsPolicyText
+# Cloudflare token: saved as soon as "Remember" is ticked (before: only after a successful test), so it survives the restart of a self-update
+Remove-Item -LiteralPath $script:CfTokenFile -ErrorAction SilentlyContinue
+$script:ui.LeCfTokenBox.Password = 'cf-secret-1'; $script:ui.LeCfRememberCheck.IsChecked = $true
+$script:ui.LeCfTokenBox.Password = ''; $script:ui.LeCfRememberCheck.IsChecked = $false; $saved1 = Test-Path -LiteralPath $script:CfTokenFile
+$script:ui.LeCfTokenBox.Password = 'cf-secret-1'; $script:ui.LeCfRememberCheck.IsChecked = $true; $script:ui.LeCfTokenBox.Password = ''
+Restore-CfToken
+Assert-That 'Cloudflare token: saved when "Remember" is ticked, restored after a restart, removed when unticked' (-not $saved1 -and $script:ui.LeCfTokenBox.Password -eq 'cf-secret-1' -and $script:ui.LeCfRememberCheck.IsChecked -and (Get-Content -LiteralPath $script:CfTokenFile -Raw) -notmatch 'cf-secret')
+$script:ui.LeCfRememberCheck.IsChecked = $false; $script:ui.LeCfTokenBox.Password = ''
 Set-Item function:Resolve-PublicName $origRpn; Set-Item function:Get-RemoteTlsCertificate $origRtc
 $script:MockTlsa = @{}
 
