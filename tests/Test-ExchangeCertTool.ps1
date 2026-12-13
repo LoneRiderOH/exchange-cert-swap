@@ -1680,6 +1680,180 @@ function global:Get-AcceptedDomain { [pscustomobject]@{ DomainName = 'contoso.co
 $script:ui.DryRunCheck.IsChecked = $true; $script:ui.CloudPasswordBox.Clear(); Reset-MockOrg
 
 # ---------------------------------------------------------------------------------------------
+# Server maintenance (tab 8 / -Maintenance): EX01 + EX02 in DAG1, run on EX01
+# ---------------------------------------------------------------------------------------------
+function New-MockHostInfo {
+    [pscustomobject]@{ Build = '15.2.2562.17'; DotNetRelease = 533320; Vc = [ordered]@{ '2012' = [version]'11.0.61030'; '2013' = [version]'12.0.40664' }
+        PowerPlan = [pscustomobject]@{ Guid = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'; Name = 'High performance' }; KeepAlive = 1800000; PendingReboot = @()
+        EditionId = 'ServerStandard'; ProductName = 'Windows Server 2022 Standard'; RamMB = 65536; PageFileAuto = $false
+        PageFiles = @([pscustomobject]@{ Name = 'C:\pagefile.sys'; InitialSize = 16384; MaximumSize = 16384 })
+        PageFileUsage = @([pscustomobject]@{ Name = 'C:\pagefile.sys'; AllocatedBaseSize = 16384; CurrentUsage = 100; PeakUsage = 200 })
+        SystemDrive = 'C:'; SystemFreeMB = 50000; Event2004 = 0; NicPower = @() }
+}
+function Reset-MockMaint {
+    $global:Calls = New-Object System.Collections.Generic.List[string]
+    $global:Mt = @{
+        Comp       = [ordered]@{ ServerWideOffline = 'Active'; HubTransport = 'Active'; FrontendTransport = 'Active'; Monitoring = 'Active'; RecoveryActionsEnabled = 'Active'; ForwardSyncDaemon = 'Inactive'; ProvisioningRps = 'Inactive' }
+        Node       = @{ EX01 = 'Up'; EX02 = 'Up' }
+        Dag        = 'DAG1'; DagServers = @('EX01', 'EX02')
+        Policy     = 'IntrasiteOnly'; MoveNow = $false
+        Copies     = @([pscustomobject]@{ Name = 'DB01\EX01'; DatabaseName = 'DB01'; MailboxServer = 'EX01'; Status = 'Mounted'; CopyQueueLength = 0; ReplayQueueLength = 0 }
+                       [pscustomobject]@{ Name = 'DB01\EX02'; DatabaseName = 'DB01'; MailboxServer = 'EX02'; Status = 'Healthy'; CopyQueueLength = 0; ReplayQueueLength = 0 })
+        Queues     = @(); Stopped = @(); Info = (New-MockHostInfo); Installer = @{}; Exit = @{}
+    }
+    Remove-Item -Path (Join-Path $tmp 'Maintenance_EX01*.json') -ErrorAction SilentlyContinue
+}
+Reset-MockMaint
+$keepExServer = ${function:global:Get-ExchangeServer}; $keepConfirm = ${function:Confirm-Action}
+function global:Get-ExchangeServer { [CmdletBinding()] param($Identity) 'EX01', 'EX02' | Where-Object { -not $Identity -or $_ -eq "$Identity" } | ForEach-Object { [pscustomobject]@{ Name = $_; Fqdn = "$($_.ToLower()).contoso.local"; ServerRole = 'Mailbox'; AdminDisplayVersion = 'Version 15.2 (Build 2562.17)' } } }
+function global:Get-MailboxServer { [CmdletBinding()] param($Identity) [pscustomobject]@{ Name = "$Identity"; DatabaseAvailabilityGroup = $Mt.Dag; DatabaseCopyAutoActivationPolicy = $Mt.Policy; DatabaseCopyActivationDisabledAndMoveNow = $Mt.MoveNow } }
+function global:Set-MailboxServer {
+    [CmdletBinding()] param($Identity, $DatabaseCopyActivationDisabledAndMoveNow, $DatabaseCopyAutoActivationPolicy)
+    if ($PSBoundParameters.ContainsKey('DatabaseCopyAutoActivationPolicy')) { $Calls.Add("Set-MailboxServer Policy $DatabaseCopyAutoActivationPolicy"); $Mt.Policy = $DatabaseCopyAutoActivationPolicy }
+    if ($PSBoundParameters.ContainsKey('DatabaseCopyActivationDisabledAndMoveNow')) {
+        $Calls.Add("Set-MailboxServer MoveNow $DatabaseCopyActivationDisabledAndMoveNow"); $Mt.MoveNow = $DatabaseCopyActivationDisabledAndMoveNow
+        if ($DatabaseCopyActivationDisabledAndMoveNow) { foreach ($c in $Mt.Copies) { $c.Status = $(if ($c.MailboxServer -eq 'EX01') { 'Healthy' } else { 'Mounted' }) } }
+    }
+}
+function global:Get-DatabaseAvailabilityGroup { [CmdletBinding()] param($Identity) [pscustomobject]@{ Name = "$Identity"; Servers = $Mt.DagServers } }
+function global:Get-MailboxDatabaseCopyStatus { [CmdletBinding()] param($Identity, $Server) $Mt.Copies | Where-Object { -not $Server -or $_.MailboxServer -eq $Server } }
+function global:Get-ServerComponentState { [CmdletBinding()] param($Identity, $Component) @($Mt.Comp.Keys) | Where-Object { -not $Component -or $_ -eq $Component } | ForEach-Object { [pscustomobject]@{ Component = $_; State = $Mt.Comp[$_] } } }
+function global:Set-ServerComponentState { [CmdletBinding()] param($Identity, $Component, $State, $Requester) $Calls.Add("Set-ServerComponentState $Component $State $Requester"); $Mt.Comp[$Component] = $State }
+function global:Redirect-Message { [CmdletBinding(SupportsShouldProcess)] param($Server, $Target) $Calls.Add("Redirect-Message $Server $Target") }
+function global:Get-Queue { [CmdletBinding()] param($Server) $Mt.Queues }
+function global:Get-ClusterNode { [CmdletBinding()] param($Name) $Mt.Node.Keys | Where-Object { -not $Name -or $_ -eq $Name } | ForEach-Object { [pscustomobject]@{ Name = $_; State = $Mt.Node[$_] } } }
+function global:Suspend-ClusterNode { [CmdletBinding()] param($Name) $Calls.Add("Suspend-ClusterNode $Name"); $Mt.Node[$Name] = 'Paused' }
+function global:Resume-ClusterNode { [CmdletBinding()] param($Name) $Calls.Add("Resume-ClusterNode $Name"); $Mt.Node[$Name] = 'Up' }
+function Get-MaintLocalServer { 'EX01' }
+function Test-MaintElevated { $true }
+function Get-MaintHostInfo { $Mt.Info }
+function Get-MaintStoppedServices { @($Mt.Stopped) }
+function Restart-MaintService { param($Name) $Calls.Add("Restart-Service $Name") }
+function Start-MaintService { param($Name) $Calls.Add("Start-Service $Name") }
+function Get-MaintInstallerInfo { param($Path) $Mt.Installer[$Path] }
+function Start-MaintInstaller { param($Path, $Arguments) $Calls.Add("Install $(Split-Path $Path -Leaf) $($Arguments -join ' ')"); $Mt.Exit[$Path] }
+function Set-MaintPowerPlan { $Calls.Add('PowerPlan') }
+function Set-MaintKeepAlive { $Calls.Add('KeepAlive') }
+function Set-MaintPageFile { param($SizeMB) $Calls.Add("PageFile $SizeMB") }
+function Restart-MaintComputer { $Calls.Add('REBOOT') }
+function Invoke-MaintRebalance { param($Script, $DagName) $Calls.Add("Rebalance $DagName") }
+function Wait-Ui { param($Seconds) }
+$mOpts = @{ PartnerServer = ''; DagName = ''; MaxQueueLength = 0; TimeoutMinutes = 1; DotNetInstaller = ''; Vc2012Installer = ''; Vc2013Installer = ''; PageFileMB = 0; Rebalance = $false }
+$mStep = { param($Step, $Opts = $mOpts) $e = $null; try { Invoke-MaintStep -Step $Step -Options $Opts } catch { $e = $_.Exception.Message }; $e }
+$mRow = { param($Check) @($script:MaintRows | Where-Object { $_.Check -eq $Check })[0] }
+$stateFile = Join-Path $tmp 'Maintenance_EX01.json'
+
+Assert-That 'tab 8 buttons exist' ([bool]($script:ui.MaintPreflightButton -and $script:ui.MaintEnterButton -and $script:ui.MaintPrereqButton -and $script:ui.MaintTuningButton -and $script:ui.MaintStatusButton -and $script:ui.MaintExitButton))
+$t = Get-MaintTopology
+Assert-That 'maintenance topology: partner discovered from the DAG, FQDN as redirect target' ($t.Dag -eq 'DAG1' -and $t.Partner -eq 'EX02' -and $t.PartnerFqdn -eq 'ex02.contoso.local')
+Assert-That 'maintenance topology: -PartnerServer FQDN override' ((Get-MaintTopology -PartnerServer 'ex02.contoso.local').Partner -eq 'EX02')
+$Mt.DagServers = @('EX01', 'EX02', 'EX03'); $e = $null; try { Get-MaintTopology } catch { $e = $_.Exception.Message }
+Assert-That 'maintenance topology: 3-member DAG without -PartnerServer -> refused' ($e -match '2 other member')
+$Mt.DagServers = @('EX01', 'EX02')
+
+# Pre-flight
+$e = & $mStep 'PreFlight'
+Assert-That 'pre-flight: healthy DAG -> exit code 0, nothing changed' ($null -eq $e -and $script:MaintExitCode -eq 0 -and $Calls.Count -eq 0 -and (& $mRow 'Copy DB01\EX02').Status -eq 'OK')
+$Mt.Copies[1].CopyQueueLength = 5; $Mt.Node.EX02 = 'Down'; $Mt.Info.EditionId = 'ServerStandardEval'
+$e = & $mStep 'PreFlight'
+Assert-That 'pre-flight: copy queue above the limit and a node Down -> FAIL, exit code 1' ($script:MaintExitCode -eq 1 -and (& $mRow 'Copy DB01\EX02').Status -eq 'FAIL' -and @($script:MaintRows | Where-Object { $_.Check -eq 'Cluster node' -and $_.Status -eq 'FAIL' }).Count -eq 1)
+Assert-That 'pre-flight: Evaluation edition -> WARN' ((& $mRow 'OS edition').Status -eq 'WARN' -and (& $mRow 'OS edition').Detail -match 'EVALUATION')
+$e = & $mStep 'Enter'
+Assert-That 'enter: unhealthy DAG -> refused, nothing changed' ($e -match 'NOT entered' -and $script:MaintExitCode -eq 2 -and $Calls.Count -eq 0 -and -not (Test-Path $stateFile))
+Reset-MockMaint
+
+# Enter
+$script:ui.DryRunCheck.IsChecked = $true
+$e = & $mStep 'Enter'
+Assert-That 'enter (dry run): nothing changed, no state file' ($null -eq $e -and $Calls.Count -eq 0 -and -not (Test-Path $stateFile) -and $Mt.Comp.ServerWideOffline -eq 'Active')
+$script:ui.DryRunCheck.IsChecked = $false
+$e = & $mStep 'Enter'
+$want = 'Set-ServerComponentState HubTransport Draining Maintenance', 'Restart-Service MSExchangeTransport', 'Redirect-Message EX01 ex02.contoso.local', 'Suspend-ClusterNode EX01', 'Set-MailboxServer MoveNow True', 'Set-MailboxServer Policy Blocked', 'Set-ServerComponentState ServerWideOffline Inactive Maintenance'
+Assert-That 'enter (live): drain, restart transport, redirect to the partner, suspend, move, block, ServerWideOffline - in that order' ($null -eq $e -and ($Calls -join '|') -eq ($want -join '|'))
+$st = Get-Content $stateFile -Raw | ConvertFrom-Json
+Assert-That 'enter (live): state file keeps the activation policy from before (IntrasiteOnly)' ($st.AutoActivationPolicy -eq 'IntrasiteOnly' -and $st.Server -eq 'EX01')
+Assert-That 'enter (live): maintenance state verified, exit code 0' ($script:MaintExitCode -eq 0 -and (& $mRow 'ServerWideOffline').Status -eq 'OK' -and (& $mRow 'Monitoring').Status -eq 'OK' -and @($script:MaintRows | Where-Object { $_.Check -eq 'Cluster node' -and $_.Server -eq 'EX01' -and $_.Status -eq 'OK' -and $_.Detail -match 'Paused' }).Count -eq 1)
+$Calls.Clear(); $e = & $mStep 'Enter'
+Assert-That 'enter again: already in maintenance -> only checks' ($null -eq $e -and $Calls.Count -eq 0 -and (& $logText) -match 'already in maintenance mode')
+$Mt.Comp.ServerWideOffline = 'Active'; $Calls.Clear(); $e = & $mStep 'Enter'
+$st = Get-Content $stateFile -Raw | ConvertFrom-Json
+Assert-That 'enter re-run after an interrupted Enter: saved policy not overwritten with Blocked; done steps skipped' ($st.AutoActivationPolicy -eq 'IntrasiteOnly' -and $Calls -notcontains 'Suspend-ClusterNode EX01' -and $Calls -notcontains 'Set-MailboxServer Policy Blocked' -and $Calls[-1] -like '*ServerWideOffline Inactive*')
+
+# Prerequisites
+$Mt.Comp.ServerWideOffline = 'Active'; $Calls.Clear()
+$e = & $mStep 'Prereqs'
+Assert-That 'prerequisites outside maintenance mode -> refused' ($e -match 'not in maintenance mode' -and $Calls.Count -eq 0)
+$Mt.Comp.ServerWideOffline = 'Inactive'
+$pkg = Join-Path $tmp 'pkg'; New-Item -ItemType Directory -Path "$pkg\2012", "$pkg\2013" -Force | Out-Null
+$net = "$pkg\ndp481-x86-x64-allos-enu.exe"; $v12 = "$pkg\2012\vcredist_x64.exe"; $v13 = "$pkg\2013\vcredist_x64.exe"
+foreach ($f in $net, $v12, $v13) { Set-Content -LiteralPath $f -Value 'x' }
+$Mt.Installer[$net] = [pscustomobject]@{ SignatureOk = $true; Signer = 'Microsoft Corporation'; ProductVersion = '4.8.09032.0' }
+$Mt.Installer[$v12] = [pscustomobject]@{ SignatureOk = $true; Signer = 'Microsoft Corporation'; ProductVersion = '11.0.61030.0' }
+$Mt.Installer[$v13] = [pscustomobject]@{ SignatureOk = $true; Signer = 'Microsoft Corporation'; ProductVersion = '12.0.40664.0' }
+$Mt.Info.DotNetRelease = 528449; $Mt.Info.Vc['2012'] = [version]'11.0.50727'; $Mt.Info.Vc['2013'] = $null
+$pOpts = $mOpts.Clone(); $pOpts.DotNetInstaller = $net; $pOpts.Vc2012Installer = $v12; $pOpts.Vc2013Installer = $v13
+$Mt.Exit[$net] = 3010; $Mt.Exit[$v12] = 0; $Mt.Exit[$v13] = 1638
+$e = & $mStep 'Prereqs' $pOpts
+Assert-That 'prerequisites (live): .NET /q /norestart, then VC++ 2012 and 2013 /install /quiet /norestart' ($null -eq $e -and ($Calls -join '|') -eq 'Install ndp481-x86-x64-allos-enu.exe /q /norestart|Install vcredist_x64.exe /install /quiet /norestart|Install vcredist_x64.exe /install /quiet /norestart')
+$log = & $logText
+Assert-That 'prerequisites: 3010 = reboot needed, 1638 = already installed, .NET Windows Update reminder' ($log -match 'REBOOT required \(exit code 3010\)' -and $log -match 'exit code 1638' -and $log -match 'only shows up in Windows Update after the reboot')
+$Calls.Clear(); $Mt.Exit[$net] = 5100
+$e = & $mStep 'Prereqs' $pOpts
+Assert-That 'prerequisites: unknown exit code -> stop, nothing else run' ($e -match 'exit code 5100' -and $Calls.Count -eq 1)
+$Calls.Clear(); $Mt.Exit[$net] = 0; $Mt.Installer[$v13].ProductVersion = '14.38.33135.0'
+$e = & $mStep 'Prereqs' $pOpts
+Assert-That 'prerequisites: VC++ 2015-2022 (v14) given for 2013 -> refused before anything runs' ($e -match 'not 12\.x' -and $Calls.Count -eq 0)
+$Mt.Installer[$v13].ProductVersion = '12.0.40664.0'; $Mt.Installer[$v12].SignatureOk = $false
+$e = & $mStep 'Prereqs' $pOpts
+Assert-That 'prerequisites: installer without a Microsoft signature -> refused' ($e -match 'no valid Microsoft signature' -and $Calls.Count -eq 0)
+$Mt.Installer[$v12].SignatureOk = $true; $Mt.Info = New-MockHostInfo
+
+# Page file plan and tuning
+$p8 = Get-MaintPageFilePlan -Info ([pscustomobject]@{ RamMB = 8192 }); $p8f = Get-MaintPageFilePlan -Info ([pscustomobject]@{ RamMB = 8192 }) -PageFileMB 4096; $p64 = Get-MaintPageFilePlan -Info ([pscustomobject]@{ RamMB = 65536 })
+Assert-That 'page file plan: < 32 GB system-managed (or the size given), >= 32 GB fixed 25 %' ($p8.SizeMB -eq 0 -and $p8.LowRam -and $p8f.SizeMB -eq 4096 -and $p64.SizeMB -eq 16384 -and -not $p64.LowRam)
+$Calls.Clear(); $e = & $mStep 'Tuning'
+Assert-That 'tuning: everything already set -> nothing changed' ($null -eq $e -and $Calls.Count -eq 0 -and (& $logText) -match 'nothing to change')
+$Mt.Info.RamMB = 8192; $Mt.Info.PageFiles = @([pscustomobject]@{ Name = 'C:\pagefile.sys'; InitialSize = 2048; MaximumSize = 2048 }); $Mt.Info.PowerPlan = [pscustomobject]@{ Guid = '381b4222-f694-41f0-9685-ff5bb260df2e'; Name = 'Balanced' }; $Mt.Info.KeepAlive = $null
+$e = & $mStep 'Tuning'
+Assert-That 'tuning (8 GB RAM, fixed 2 GB page file): power plan, KeepAliveTime, page file back to system-managed + low-RAM warning' ($null -eq $e -and ($Calls -join '|') -eq 'PowerPlan|KeepAlive|PageFile 0' -and (& $logText) -match 'below Exchange')
+$Calls.Clear(); $Mt.Info = New-MockHostInfo; $Mt.Info.RamMB = 131072; $Mt.Info.PageFileAuto = $true; $Mt.Info.PageFileUsage[0].AllocatedBaseSize = 4096; $Mt.Info.SystemFreeMB = 20000
+$e = & $mStep 'Tuning'
+Assert-That 'tuning: not enough free space for the 32 GB page file -> refused, nothing changed' ($e -match 'Not enough free space' -and $Calls.Count -eq 0)
+$Mt.Comp.ServerWideOffline = 'Active'; $e = & $mStep 'Tuning'
+Assert-That 'tuning outside maintenance mode -> refused' ($e -match 'not in maintenance mode')
+$Mt.Comp.ServerWideOffline = 'Inactive'; $Mt.Info = New-MockHostInfo
+
+# Reboot: never without a Yes
+$Mt.Info.PendingReboot = @('Windows Update'); $Calls.Clear()
+function Confirm-Action { param($Message, $Title) $false }
+Invoke-MaintRebootPrompt
+Assert-That 'reboot pending, answer No -> not restarted' ($Calls.Count -eq 0 -and (& $logText) -match 'Not restarted')
+function Confirm-Action { param($Message, $Title) $true }
+$script:ui.DryRunCheck.IsChecked = $true; Invoke-MaintRebootPrompt
+Assert-That 'reboot pending, Yes in dry run -> not restarted' ($Calls.Count -eq 0)
+$script:ui.DryRunCheck.IsChecked = $false; Invoke-MaintRebootPrompt
+Assert-That 'reboot pending, Yes (live) -> restarted' (($Calls -join '|') -eq 'REBOOT')
+Set-Item -Path function:Confirm-Action -Value $keepConfirm; $Mt.Info = New-MockHostInfo
+
+# Status and Exit
+$Calls.Clear(); $e = & $mStep 'Status'
+Assert-That 'status in maintenance: read-only, node Paused OK' ($null -eq $e -and $Calls.Count -eq 0 -and @($script:MaintRows | Where-Object { $_.Check -eq 'Cluster node' -and $_.Server -eq 'EX01' -and $_.Status -eq 'OK' }).Count -eq 1)
+$Mt.Stopped = @('MSExchangeFrontendTransport'); $xOpts = $mOpts.Clone(); $xOpts.Rebalance = $true; $keepExPath = $env:ExchangeInstallPath; $env:ExchangeInstallPath = $tmp
+$e = & $mStep 'Exit' $xOpts
+$want = 'Start-Service MSExchangeFrontendTransport', 'Set-ServerComponentState ServerWideOffline Active Maintenance', 'Resume-ClusterNode EX01', 'Set-MailboxServer Policy IntrasiteOnly', 'Set-MailboxServer MoveNow False', 'Set-ServerComponentState HubTransport Active Maintenance', 'Restart-Service MSExchangeTransport', 'Rebalance DAG1'
+Assert-That 'exit (live): start stopped services, online, resume, saved policy restored, transport back, rebalance' ($null -eq $e -and ($Calls -join '|') -eq ($want -join '|'))
+Assert-That 'exit: ForwardSyncDaemon / ProvisioningRps Inactive is INFO, exit code 0' ($script:MaintExitCode -eq 0 -and (& $mRow 'Component ForwardSyncDaemon').Status -eq 'INFO' -and (& $mRow 'Server components').Status -eq 'OK')
+Assert-That 'exit: state file closed as .done.json' (-not (Test-Path $stateFile) -and @(Get-ChildItem $tmp -Filter 'Maintenance_EX01_*.done.json').Count -eq 1)
+$env:ExchangeInstallPath = $keepExPath
+Reset-MockMaint; $Mt.Comp.ServerWideOffline = 'Inactive'; $Mt.Comp.HubTransport = 'Draining'; $Mt.Node.EX01 = 'Paused'; $Mt.Policy = 'Blocked'; $Mt.MoveNow = $true
+$e = & $mStep 'Exit'
+Assert-That 'exit without a state file -> Unrestricted with a warning' ($null -eq $e -and $Calls -contains 'Set-MailboxServer Policy Unrestricted' -and (& $logText) -match 'Unrestricted will be set')
+
+Set-Item -Path function:global:Get-ExchangeServer -Value $keepExServer
+Remove-Item function:global:Get-MailboxServer, function:global:Set-MailboxServer, function:global:Get-DatabaseAvailabilityGroup, function:global:Get-MailboxDatabaseCopyStatus, function:global:Get-ServerComponentState, function:global:Set-ServerComponentState, function:global:Redirect-Message, function:global:Get-Queue, function:global:Get-ClusterNode, function:global:Suspend-ClusterNode, function:global:Resume-ClusterNode
+$script:ui.DryRunCheck.IsChecked = $true; Reset-MockOrg
+
+# ---------------------------------------------------------------------------------------------
 Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 if ($script:Failures) { Write-Host "`n$($script:Failures) check(s) FAILED" -ForegroundColor Red; exit 1 }
 Write-Host "`nAll checks passed." -ForegroundColor Green

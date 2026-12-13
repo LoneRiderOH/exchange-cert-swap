@@ -11,7 +11,7 @@ It covers the whole process: inventory, validation, import, enable, SMTP connect
 
 ![Main window](docs/main-window.png)
 
-**Contents:** [Features](#features) · [Requirements](#requirements) · [Quick start](#quick-start) · [Step-by-step](#step-by-step) · [Certificate already issued or installed](#certificate-already-issued-or-installed) · [CSR](#commercial-or-internal-ca-csr) · [Auth certificate](#auth-oauth-certificate) · [SMTP connectors](#smtp-connectors-default-frontend) · [Hybrid](#hybrid-exchange-online) · [POP3/IMAP4](#pop3-and-imap4) · [Mail flow checks](#mail-flow-checks) · [Rollback](#rollback) · [Edge](#edge-transport-servers) · [HAProxy](#haproxy-tls-termination) · [Free certificates](#free-certificates-acme) · [Automatic renewal](#automatic-renewal--renew) · [Things to know](#things-to-know) · [Known limitations](#known-limitations) · [Admin tools (tab 6)](#admin-tools-tab-6) · [Cloud mailboxes (tab 7)](#cloud-mailboxes-without-an-on-premises-object-tab-7) · [Updates](#updates) · [Testing](#testing-without-exchange) · [Parameters](#parameters)
+**Contents:** [Features](#features) · [Requirements](#requirements) · [Quick start](#quick-start) · [Step-by-step](#step-by-step) · [Certificate already issued or installed](#certificate-already-issued-or-installed) · [CSR](#commercial-or-internal-ca-csr) · [Auth certificate](#auth-oauth-certificate) · [SMTP connectors](#smtp-connectors-default-frontend) · [Hybrid](#hybrid-exchange-online) · [POP3/IMAP4](#pop3-and-imap4) · [Mail flow checks](#mail-flow-checks) · [Rollback](#rollback) · [Edge](#edge-transport-servers) · [HAProxy](#haproxy-tls-termination) · [Free certificates](#free-certificates-acme) · [Automatic renewal](#automatic-renewal--renew) · [Things to know](#things-to-know) · [Known limitations](#known-limitations) · [Admin tools (tab 6)](#admin-tools-tab-6) · [Cloud mailboxes (tab 7)](#cloud-mailboxes-without-an-on-premises-object-tab-7) · [Server maintenance (tab 8)](#server-maintenance-tab-8) · [Updates](#updates) · [Testing](#testing-without-exchange) · [Parameters](#parameters)
 
 ## Features
 
@@ -48,6 +48,7 @@ It covers the whole process: inventory, validation, import, enable, SMTP connect
 - **Automatic renewal**: `-Renew` renews a free certificate and installs it on all servers. A button creates the scheduled task, and another tests it once through Task Scheduler without changing anything. See [Automatic renewal](#automatic-renewal--renew).
 - **Admin tools (tab 6)**: daily certificate expiry report by e-mail, **Fix Exchange URLs**, TLS settings and Extended Protection checks, Microsoft's Health Checker, Kerberos ASA check and roll, DANE (TLSA publishing via Cloudflare), MTA-STS and TLS-RPT, Graph API readiness for hybrid and a free/busy test. See [Admin tools](#admin-tools-tab-6).
 - **Cloud mailboxes without an on-premises object (tab 7)**: finds Exchange Online mailboxes with no on-premises remote mailbox: created in the cloud instead of through hybrid, or licensed in the cloud for a synchronized user. For one user at a time, it gives the mailbox its on-premises object with the cloud mailbox's ExchangeGuid: a new AD user, an existing AD user that isn't synchronized yet, or the already synchronized user. Directory sync then links it to the cloud user by soft or hard match, and the tool checks the result. Works with Entra Connect Sync and Entra Cloud Sync. See [Cloud mailboxes](#cloud-mailboxes-without-an-on-premises-object-tab-7).
+- **Server maintenance (tab 8)**: patches one member of a two-member DAG: pre-flight health check, maintenance mode in and out (drain, redirect, move the databases, ServerWideOffline, restore the saved activation policy), .NET 4.8.1 and VC++ 2012/2013 installs, power plan, KeepAliveTime and page file. Never reboots on its own. See [Server maintenance](#server-maintenance-tab-8).
 - **Self-update**: checks GitHub releases at start and installs a new version only after checking its SHA-256, that it parses, its version and (if your copy is signed) its signer. See [Updates](#updates).
 - **Safe removal of the old certificate**: a certificate is removed only if:
   - its server passed verification
@@ -77,6 +78,7 @@ It covers the whole process: inventory, validation, import, enable, SMTP connect
 | Certificate | A PFX (`.pfx`/`.p12`) **with private key**, ideally including the intermediate CA certificates, **or** a free ACME certificate (see below) |
 | Hybrid (optional) | Step D: the [ExchangeOnlineManagement](https://www.powershellgallery.com/packages/ExchangeOnlineManagement) module (the tool offers to install it for the current user, and also finds a copy installed from PowerShell 7) and an Exchange administrator in Exchange Online. Auth certificate upload: a Global Administrator or Application Administrator in Entra ID, outbound HTTPS to `github.com` and Microsoft Graph, and a domain-joined machine. |
 | Cloud mailboxes (tab 7) | Entra Connect Sync or Entra Cloud Sync. An Exchange administrator in Exchange Online. The [Microsoft.Graph.Authentication](https://www.powershellgallery.com/packages/Microsoft.Graph.Authentication) module (the tool offers to install it); an admin consents to `User.Read.All`, `RoleManagement.Read.Directory` and `OnPremDirectorySynchronization.Read.All`, plus `User.ReadWrite.All` for hard match. Cloud Sync also needs `Application.Read.All` and `Synchronization.Read.All`, plus `Synchronization.ReadWrite.All` and the Hybrid Identity Administrator role for *Sync now*. Optional: PowerShell remoting to the Entra Connect server for its scope check and the delta sync. Rights to create users in the target OU (Recipient Management on-premises), and AD rights to move users or change the scoping group if you use those steps. |
+| Server maintenance (tab 8) | Run **elevated on the DAG member you patch**, in the Exchange Management Shell or with the Exchange snap-in. A two-member DAG (or give the partner). The FailoverClusters module (installed with the DAG). The installer files for .NET 4.8.1 and VC++ 2012/2013 if they are missing. |
 | Free certificates only | The [Posh-ACME](https://www.powershellgallery.com/packages/Posh-ACME) module (the tool can install it), outbound HTTPS to the CA's ACME server, and public DNS names. HTTP-01 also needs inbound port 80 from the internet to the Exchange servers and admin share access (`\\server\C$`) to each server. |
 
 **Not supported:** Exchange 2013 or older. Edge Transport servers aren't in Active Directory, so the tool can't reach them; it creates an [install package](#edge-transport-servers) for them instead.
@@ -103,7 +105,8 @@ It covers the whole process: inventory, validation, import, enable, SMTP connect
 > - tab 4: *Rolling restart*;
 > - tab 5: removal;
 > - tab 6: the buttons ending in `...` (*Fix URLs*, *Fix TLS settings*, *Roll ASA*, *Publish/Remove TLSA*, *Enable Graph API flow*, the report task);
-> - tab 7: *Link selected...* and *Sync now...*.
+> - tab 7: *Link selected...* and *Sync now...*;
+> - tab 8: *Enter*, *Prerequisites*, *OS tuning* and *Exit* (Pre-flight and Status are read-only).
 
 | Tab | What happens | Changes anything? |
 |---|---|---|
@@ -115,6 +118,7 @@ It covers the whole process: inventory, validation, import, enable, SMTP connect
 | **5. Remove old certificate** *(optional)* | Click **Load candidates**. The `Blockers` column shows why a certificate can't be removed yet. Select the rows to remove and confirm. | Yes |
 | **6. Admin tools** | Report, URLs, security checks, DANE/MTA-STS, hybrid checks, updates. See [Admin tools](#admin-tools-tab-6). | Only the buttons ending in `...` |
 | **7. Cloud mailboxes** | Find Exchange Online mailboxes without an on-premises remote mailbox and link them, one user at a time (new AD user, existing AD user, or already synced user; Entra Connect Sync or Cloud Sync). See [Cloud mailboxes](#cloud-mailboxes-without-an-on-premises-object-tab-7). | Only the buttons ending in `...` |
+| **8. Maintenance** | Patch the DAG member the tool runs on: Pre-flight, Enter maintenance, Prerequisites, OS tuning, Status, Exit maintenance. See [Server maintenance](#server-maintenance-tab-8). | Enter, Prerequisites, OS tuning and Exit (asks first, follows Dry run). Never reboots without asking |
 
 ## Certificate already issued or installed
 
@@ -631,6 +635,46 @@ Choose **Soft** or **Hard** match (ignored for synced users). The tool reads eve
 - the on-premises and cloud ExchangeGuid are equal, and the cloud ExchangeGuid hasn't changed;
 - Entra ID didn't create a **second user** for the AD object (searched by `objectGUID` and `mS-DS-ConsistencyGuid` anchors), which means a failed match. In that case, check the sync export or provisioning errors.
 
+## Server maintenance (tab 8)
+
+Patches one member of a **two-member DAG** safely: moves its work to the other member, installs the prerequisites, tunes the OS and brings it back. Run the tool **elevated, on the server you patch**. Tab 8 always works on that server, not on the tab 1 selection. The other DAG member is only read and used as the `Redirect-Message` target. Nothing is ever changed on it.
+
+The partner and the DAG are discovered (`Get-MailboxServer`, `Get-DatabaseAvailabilityGroup`). Enter them on tab 8 (or `-PartnerServer` / `-DagName`) only to override, for example in a DAG with more than two members. Every step follows **Dry run**, asks before it changes anything and ends with a summary (OK / WARN / FAIL). The same steps run without the GUI with `-Maintenance <step>` (dry run unless `-Live`; one `y/N` question per step).
+
+| Step | What it does |
+|---|---|
+| **Pre-flight** (read-only) | Every copy from `Get-MailboxDatabaseCopyStatus *` must be Healthy or Mounted, with copy and replay queues at or below `-MaxQueueLength` (default 0). Every cluster node must be Up. It also reports the Exchange build, the .NET release, VC++ 2012/2013 x64, the page file (with `Win32_PageFileUsage` and *Resource-Exhaustion-Detector* event 2004 in the last 7 days), the power plan, `KeepAliveTime`, NIC power saving, a pending reboot and the OS edition (WARN on an **Evaluation** edition) |
+| **Enter maintenance** | Refuses when the DAG isn't healthy. Then:<br>1. HubTransport **Draining** (requester Maintenance), restarts MSExchangeTransport and runs `Redirect-Message` to the partner's FQDN.<br>2. Saves `DatabaseCopyAutoActivationPolicy` to `logs\Maintenance_<server>.json`.<br>3. Runs `Suspend-ClusterNode`, then `Set-MailboxServer` with `-DatabaseCopyActivationDisabledAndMoveNow $true` and `-DatabaseCopyAutoActivationPolicy Blocked`.<br>4. Waits (up to `-TimeoutMinutes`, default 15) until no database is mounted here.<br>5. Sets **ServerWideOffline Inactive**.<br><br>It then checks the result. HubTransport shows Inactive, which is expected because ServerWideOffline overrides Draining. Monitoring and RecoveryActionsEnabled stay Active, the node is Paused, and only empty, Shadow or Poison queues are left |
+| **Prerequisites** (maintenance mode only) | **.NET Framework 4.8.1** (Release ≥ 533320; `/q /norestart`), **VC++ 2012 x64** (11.0.61030) and **VC++ 2013 x64** (12.0.40664) (`/install /quiet /norestart`). Each is installed only when the installed version is older. Give the installer files on tab 8 or with `-DotNetInstaller`, `-Vc2012Installer` and `-Vc2013Installer`; nothing is downloaded. A file must be Microsoft-signed and the right product: a VC++ 2015-2022 (v14) `VC_redist.x64.exe` is refused, because it does not satisfy Exchange. Exit codes: 0 OK, 3010/1641 OK + reboot, 1638 already installed. Anything else stops the run |
+| **OS tuning** (maintenance mode only) | **High performance** power plan, `KeepAliveTime` 1800000 (30 minutes), page file. Only what differs is changed, and the before and after values are logged |
+| **Status / verify** (read-only) | Component states, queues, stopped automatic `MSExchange*` services, the DAG and the settings. What it expects depends on whether the server is in maintenance mode |
+| **Exit maintenance** | Offers to start stopped automatic `MSExchange*` services. Then sets ServerWideOffline Active, runs `Resume-ClusterNode` and restores the **saved** activation policy (Unrestricted, with a warning, when there is no state file). Sets MoveNow back to `$false`, HubTransport Active and restarts transport. Waits until the copies are healthy and the queues drained. Then checks: every component is Active, except ForwardSyncDaemon and ProvisioningRps, which are normally Inactive on-premises. With **Rebalance** ticked (`-Rebalance`) it runs `RedistributeActiveDatabases.ps1 -BalanceDbsByActivationPreference` |
+
+**Re-running is safe.** Every step checks the current state first. Enter keeps the policy saved by the first run, so a second run never saves *Blocked*. After a reboot, run **Status**, then continue. When Exit succeeds, the state file is renamed to `Maintenance_<server>_<time>.done.json`.
+
+**The tool never reboots on its own.** After Prerequisites and Tuning it reports a pending reboot and asks. Answer No and restart yourself when you're ready.
+
+**Page file.** With **32 GB RAM or more**, the page file is fixed at 25 % of RAM, as Exchange recommends. The tool first checks that the system drive keeps 2 GB free. **Below 32 GB** the server is under Exchange's requirements anyway: the tool sets the page file to **system-managed** and warns, or uses the fixed size you enter (`-PageFileMB`). A fixed 25 % page file (2 GB) on an 8 GB VM used up the commit limit and froze it. That is why the low-RAM case is not "fixed 25 %". Health Checker will keep flagging it. Event 2004 in the report shows when memory actually ran out. Page file changes take effect after a reboot.
+
+**.NET 4.8.1 and VC++.**
+- The .NET 4.8.1 cumulative update shows up in Windows Update only **after** the reboot, so run Windows Update again.
+- The first boot after the .NET upgrade is slow (10–30 minutes) while .NET recompiles its assemblies.
+- Windows Update never updates VC++ 2012/2013. Download them from Microsoft: [.NET 4.8.1](https://dotnet.microsoft.com/download/dotnet-framework/net481), [VC++ 2012 x64](https://download.microsoft.com/download/1/6/B/16B06F60-3B20-4FF2-B699-5E9B7962F9AE/VSU_4/vcredist_x64.exe) (Update 4), [VC++ 2013 x64](https://aka.ms/highdpimfc2013x64enu) (the links from Microsoft's Exchange prerequisites page).
+
+**A full patch cycle**, on the server you patch, in an elevated Exchange Management Shell (or with the tab 8 buttons in the same order):
+
+```powershell
+.\ExchangeCertTool.ps1 -Maintenance PreFlight
+.\ExchangeCertTool.ps1 -Maintenance Enter -Live
+.\ExchangeCertTool.ps1 -Maintenance Prereqs -Live -DotNetInstaller D:\ndp481-x86-x64-allos-enu.exe -Vc2012Installer D:\vc2012\vcredist_x64.exe -Vc2013Installer D:\vc2013\vcredist_x64.exe
+.\ExchangeCertTool.ps1 -Maintenance Tuning -Live
+# reboot (the tool asks), Windows Update, reboot again
+.\ExchangeCertTool.ps1 -Maintenance Status
+.\ExchangeCertTool.ps1 -Maintenance Exit -Live -Rebalance
+```
+
+Then repeat on the other member. Exit codes: 0 no FAIL, 1 FAIL items, 2 the step stopped with an error. The log is `logs\Maintenance_<server>_<timestamp>.log`.
+
 ## Updates
 
 At start (switch it off on tab 6) and with **Check for updates now**, the tool reads the latest release of this repository. When a newer version exists, it shows the release notes:
@@ -672,6 +716,7 @@ The SHA-256 file comes from the same release. It proves that the download is com
 
 - **Rollback** needs the old certificate to be still installed. Snapshots from older versions of the tool don't record self-signed IIS certificates or empty POP/IMAP names, so those aren't restored from them.
 - **Tab 7 (cloud mailboxes)** is tested against mocked Exchange, Exchange Online, Microsoft Graph, Active Directory, the Entra Connect server and the Cloud Sync API only. Try it on a test user first, in Dry run, then live. Not covered: AD users whose UPN differs from the cloud UPN that are already synced (alternate login ID), Entra Connect with a custom source anchor (hard match only), Cloud Sync configurations not named after their AD domain when there are several, and nested scoping groups (Cloud Sync doesn't support them either).
+- **Tab 8 (server maintenance)** is tested against mocked Exchange, cluster, service and installer cmdlets only, never on a real DAG. Run every step in Dry run first, and do the first live cycle on a test DAG or in a maintenance window, watching each step.
 - **Tab 6 tools** are tested against mocked Exchange, Cloudflare, DNS, remoting, Task Scheduler and GitHub. The self-update test does the real install path on a copy of the script. Run each check once in your environment before relying on it.
 - **`-Renew` and the renewal task** are tested here against mocked Exchange and Task Scheduler cmdlets. On your server, **Test the task...** does one real dry run through Task Scheduler. Use it before relying on the task.
 - **Exchange Online and Entra ID** (Step D, the Auth upload, the hybrid app setup) need an interactive sign-in, so unattended `-Renew` can't change anything there. Step D and the hybrid app check and setup have been tested against mocked cmdlets only. The Auth upload, creating the app and the clean-up are done by Microsoft's script, which the tool only starts.
@@ -703,6 +748,7 @@ The SHA-256 file comes from the same release. It proves that the download is com
   - DANE publish and clean-up (the new certificate's record is never deleted), MTA-STS policies and files;
   - Graph readiness and enabling, the free/busy test;
 - tab 7: OU sync scope (Entra Connect and Cloud Sync OU and group filters), the address list, the source anchor (`objectGUID` / `mS-DS-ConsistencyGuid`), each blocker (routing contact, admin role, matching blocks, old immutable ID, UPN suffix, mail user, mailbox in both places, AD user already synced as a second user), soft and hard match for new and existing AD users (dry run and live), the move into scope and the scoping group, synced users never mail-enabled, shared mailboxes, a failed ExchangeGuid step, the delta sync, Cloud Sync on-demand provisioning (refused out of scope, failure details), and verification (not synced, linked, duplicate user, changed ExchangeGuid);
+- tab 8: partner discovery and override, pre-flight FAIL and OK, Enter (dry run, live order of the steps, state saved once, re-run), Prerequisites (refused outside maintenance mode, exit codes 0/3010/1638/other, wrong VC++ version, unsigned file), the page file plan and the free-space check, tuning, the reboot question (never without Yes), Status and Exit (saved or default policy, services, rebalance, state file closed);
 - the self-update: SHA-256 mismatch, wrong version, skip a version, offline, and a real install with backup on a copy of the script.
 
 It prints PASS/FAIL per check and exits with 1 if any check fails:
@@ -744,6 +790,7 @@ The full notes are on the [releases page](https://github.com/LoneRiderOH/exchang
 
 | Version | Changes |
 |---|---|
+| **1.4.0** | New tab **8. Maintenance** and `-Maintenance <step>`: patch one member of a two-member DAG. **Pre-flight** (read-only health and settings report), **Enter** and **Exit** maintenance mode (saves and restores the activation policy, idempotent, never touches the partner except as the redirect target), **Prerequisites** (.NET 4.8.1, VC++ 2012/2013 x64 from the files you give, Microsoft-signed only), **OS tuning** (power plan, KeepAliveTime, page file: 25 % only with 32 GB RAM or more), **Status**. Dry run, a confirmation per step, a summary; never reboots on its own. |
 | **1.3.1** | New **Remove CVE-2026-145693 mitigation...** on tab 6: removes the EOMT-named rule again (asks first, Dry run, warns that OWA is vulnerable again). The security check offers to apply the mitigation right away when a server has none. Fixed: the Cloudflare token was saved only after a successful test or order, so ticking *Remember the token* alone did not keep it over the restart after a self-update; it is now saved when the box is ticked, when the token changes and when the tool closes. |
 | **1.3.0** | Server security check: detects whether each server has Microsoft's mitigation for the exploited OWA zero-day **CVE-2026-145693** (outbound rule adding `Content-Security-Policy` to OWA, any name, including the OWA `web.config`), and says what to do: URL Rewrite module, blocked or disabled EEMS, EOMT. New **Apply CVE-2026-145693 mitigation...** on tab 6: adds EOMT's own rule, also on servers EOMT skips (15.2.2562.45 or newer); asks first, Dry run, rollback script, no restart. |
 | **1.2.2** | **Fix TLS settings...** saves the old values before writing, so a server where the write or the check afterwards fails can still be rolled back (and is still in the restart list). The security check compares TLS protocols by their effective state, so a fixed server (`Enabled` = 1, `DisabledByDefault` = 0) no longer shows as *differs between servers*. The Dry run box is locked while an action runs. Servers that can't be read are named in a warning. |
@@ -770,7 +817,7 @@ For your own experiments, dot-source the script with `-LoadOnly`. This defines t
 | `-LogDirectory <path>` | Folder for log files. Default: `.\logs` next to the script |
 | `-LoadOnly` | Load the functions and build the window without connecting to Exchange or showing it (for testing) |
 | `-Renew` | [Automatic renewal](#automatic-renewal--renew) without the GUI, for a scheduled task. Dry run unless `-Live` is given |
-| `-Live` | With `-Renew`: make the changes |
+| `-Live` | With `-Renew` or `-Maintenance`: make the changes |
 | `-RemoveOld` | With `-Renew`: remove the previous IIS certificate after every server passed verification |
 | `-RenewDays <n>` | With `-Renew`: renew when the current certificate has fewer days left. Default: 30 |
 | `-ForceRenew` | With `-Renew`: request a new certificate now, whatever the days left (never reuses the one on IIS) |
@@ -781,6 +828,15 @@ For your own experiments, dot-source the script with `-LoadOnly`. This defines t
 | `-WarnDays <n>` | With `-Report`: warn when fewer days are left. Default: 30 (60 for the Auth certificate) |
 | `-ReportEndpoints <host[:port][]>` | With `-Report`: extra endpoints to check, such as a load balancer or Edge `:25`. Default port 443 |
 | `-ReportOnlyProblems` | With `-Report`: send no e-mail when everything is OK |
+| `-Maintenance <step>` | [Server maintenance](#server-maintenance-tab-8) without the GUI, on this server: `PreFlight`, `Enter`, `Prereqs`, `Tuning`, `Status` or `Exit`. Dry run unless `-Live`. Exit code 0 OK, 1 FAIL items, 2 stopped |
+| `-PartnerServer <name>` | With `-Maintenance`: the DAG member that takes over (redirect target). Default: discovered, the other member of the DAG |
+| `-DagName <name>` | With `-Maintenance`: the DAG. Default: from `Get-MailboxServer` |
+| `-MaxQueueLength <n>` | With `-Maintenance`: highest copy/replay queue length that counts as healthy. Default: 0 |
+| `-TimeoutMinutes <n>` | With `-Maintenance`: how long Enter waits for the databases to move and Exit for the copies to get healthy. Default: 15 |
+| `-DotNetInstaller <file>` | With `-Maintenance Prereqs`: the .NET Framework 4.8.1 installer (`ndp481-x86-x64-allos-enu.exe` or `NDP481-Web.exe`) |
+| `-Vc2012Installer <file>` / `-Vc2013Installer <file>` | With `-Maintenance Prereqs`: `vcredist_x64.exe` of VC++ 2012 (11.0.61030) / 2013 (12.0.40664) |
+| `-PageFileMB <n>` | With `-Maintenance Tuning`, below 32 GB RAM: fixed page file size instead of system-managed |
+| `-Rebalance` | With `-Maintenance Exit`: rebalance the DAG's databases by activation preference afterwards |
 
 ## Disclaimer
 
