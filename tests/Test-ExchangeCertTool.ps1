@@ -1743,7 +1743,7 @@ $mStep = { param($Step, $Opts = $mOpts) $e = $null; try { Invoke-MaintStep -Step
 $mRow = { param($Check) @($script:MaintRows | Where-Object { $_.Check -eq $Check })[0] }
 $stateFile = Join-Path $tmp 'Maintenance_EX01.json'
 
-Assert-That 'tab 8 buttons exist' ([bool]($script:ui.MaintPreflightButton -and $script:ui.MaintEnterButton -and $script:ui.MaintPrereqButton -and $script:ui.MaintTuningButton -and $script:ui.MaintStatusButton -and $script:ui.MaintExitButton))
+Assert-That 'tab 8 buttons exist' ([bool]($script:ui.MaintDotNetBrowse -and $script:ui.MaintVc2012Browse -and $script:ui.MaintVc2013Browse -and $script:ui.MaintPreflightButton -and $script:ui.MaintEnterButton -and $script:ui.MaintPrereqButton -and $script:ui.MaintTuningButton -and $script:ui.MaintStatusButton -and $script:ui.MaintExitButton))
 $t = Get-MaintTopology
 Assert-That 'maintenance topology: partner discovered from the DAG, FQDN as redirect target' ($t.Dag -eq 'DAG1' -and $t.Partner -eq 'EX02' -and $t.PartnerFqdn -eq 'ex02.contoso.local')
 Assert-That 'maintenance topology: -PartnerServer FQDN override' ((Get-MaintTopology -PartnerServer 'ex02.contoso.local').Partner -eq 'EX02')
@@ -1772,6 +1772,7 @@ $want = 'Set-ServerComponentState HubTransport Draining Maintenance', 'Restart-S
 Assert-That 'enter (live): drain, restart transport, redirect to the partner, suspend, move, block, ServerWideOffline - in that order' ($null -eq $e -and ($Calls -join '|') -eq ($want -join '|'))
 $st = Get-Content $stateFile -Raw | ConvertFrom-Json
 Assert-That 'enter (live): state file keeps the activation policy from before (IntrasiteOnly)' ($st.AutoActivationPolicy -eq 'IntrasiteOnly' -and $st.Server -eq 'EX01')
+Assert-That 'tab 8 status line: server, DAG, partner, IN MAINTENANCE MODE' ($script:ui.MaintStateText.Text -match 'EX01' -and $script:ui.MaintStateText.Text -match 'DAG1' -and $script:ui.MaintStateText.Text -match 'ex02\.contoso\.local' -and $script:ui.MaintStateText.Text -match 'IN MAINTENANCE MODE')
 Assert-That 'enter (live): maintenance state verified, exit code 0' ($script:MaintExitCode -eq 0 -and (& $mRow 'ServerWideOffline').Status -eq 'OK' -and (& $mRow 'Monitoring').Status -eq 'OK' -and @($script:MaintRows | Where-Object { $_.Check -eq 'Cluster node' -and $_.Server -eq 'EX01' -and $_.Status -eq 'OK' -and $_.Detail -match 'Paused' }).Count -eq 1)
 $Calls.Clear(); $e = & $mStep 'Enter'
 Assert-That 'enter again: already in maintenance -> only checks' ($null -eq $e -and $Calls.Count -eq 0 -and (& $logText) -match 'already in maintenance mode')

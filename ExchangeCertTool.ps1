@@ -6425,7 +6425,7 @@ function Invoke-MaintStep {
         if (@($script:MaintRows | Where-Object Status -eq 'FAIL')) { $script:MaintExitCode = 1 }
     }
     catch { $script:MaintExitCode = 2; throw }
-    finally { Write-MaintSummary -Step $Step }
+    finally { Write-MaintSummary -Step $Step; Update-MaintStateText -Options $Options }
 }
 
 # Tab 8 fields -> the same options the -Maintenance parameters give.
@@ -6436,6 +6436,27 @@ function Get-MaintUiOptions {
     @{ PartnerServer = $u.MaintPartnerBox.Text.Trim(); DagName = $u.MaintDagBox.Text.Trim(); MaxQueueLength = 0; TimeoutMinutes = 15
         DotNetInstaller = $u.MaintDotNetBox.Text.Trim(); Vc2012Installer = $u.MaintVc2012Box.Text.Trim(); Vc2013Installer = $u.MaintVc2013Box.Text.Trim()
         PageFileMB = $(if ($pf) { [int]$pf } else { 0 }); Rebalance = [bool]$u.MaintRebalanceCheck.IsChecked }
+}
+
+function Select-MaintInstaller {
+    param($Box, [string]$Filter)
+    $dlg = New-Object Microsoft.Win32.OpenFileDialog
+    $dlg.Filter = $Filter
+    if ($dlg.ShowDialog($script:Window)) { $Box.Text = $dlg.FileName }
+}
+
+# Tab 8 status line: this server, its DAG and partner, in maintenance or not (after every step).
+function Update-MaintStateText {
+    param([hashtable]$Options)
+    if (-not ($script:ui -and $script:ui.MaintStateText)) { return }
+    $t = $script:ui.MaintStateText
+    try {
+        $topo = Get-MaintTopology -PartnerServer $Options.PartnerServer -DagName $Options.DagName
+        $in = Test-MaintInMaintenance -Server $topo.Server
+        $t.Text = "$($topo.Server)  |  DAG $($topo.Dag)  |  partner $($topo.PartnerFqdn)  |  $(if ($in) { 'IN MAINTENANCE MODE' } else { 'not in maintenance mode' })"
+        $t.Foreground = $(if ($in) { 'DarkOrange' } else { 'DarkGreen' })
+    }
+    catch { $t.Text = "$(Get-MaintLocalServer)  |  state unknown: $($_.Exception.Message)"; $t.Foreground = 'Firebrick' }
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -7341,34 +7362,76 @@ function Invoke-UnattendedRenewal {
         </DockPanel>
       </TabItem>
       <TabItem Header="8. Maintenance">
-        <StackPanel Margin="8">
-          <TextBlock TextWrapping="Wrap" Text="Patch cycle for THIS server (the one running the tool) in a DAG. The partner is only read and used as the Redirect-Message target. Order: Pre-flight check, Enter maintenance, Install prerequisites, OS tuning, then reboot, Windows Update and reboot yourself (the tool never reboots on its own, it asks), Status / verify, Exit maintenance. Every step reads the current state first and can be run again after a reboot; the activation policy from before Enter is kept in logs\Maintenance_&lt;server&gt;.json. Dry run applies."/>
-          <Grid Margin="0,8,0,0">
-            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-            <Grid.RowDefinitions><RowDefinition/><RowDefinition/><RowDefinition/></Grid.RowDefinitions>
-            <TextBlock Text="Redirect target:" VerticalAlignment="Center" Margin="0,0,6,4"/>
-            <TextBox x:Name="MaintPartnerBox" Grid.Column="1" Margin="0,0,12,4" ToolTip="Empty = the other member of this server's DAG. Only read and used as the Redirect-Message target."/>
-            <TextBlock Grid.Column="2" Text="DAG:" VerticalAlignment="Center" Margin="0,0,6,4"/>
-            <TextBox x:Name="MaintDagBox" Grid.Column="3" Margin="0,0,0,4" ToolTip="Empty = this server's DAG (Get-MailboxServer)."/>
-            <TextBlock Grid.Row="1" Text=".NET 4.8.1 installer:" VerticalAlignment="Center" Margin="0,0,6,4"/>
-            <TextBox x:Name="MaintDotNetBox" Grid.Row="1" Grid.Column="1" Margin="0,0,12,4" ToolTip="Path to ndp481-x86-x64-allos-enu.exe (offline) or NDP481-Web.exe. Only used when .NET is older than 4.8.1."/>
-            <TextBlock Grid.Row="1" Grid.Column="2" Text="Fixed page file (MB):" VerticalAlignment="Center" Margin="0,0,6,4"/>
-            <TextBox x:Name="MaintPageFileBox" Grid.Row="1" Grid.Column="3" Margin="0,0,0,4" ToolTip="Only for servers with less than 32 GB RAM (e.g. 16384 on 8 GB). Empty = system-managed. With 32 GB or more the tool always uses a fixed 25 % of RAM."/>
-            <TextBlock Grid.Row="2" Text="VC++ 2012 x64 installer:" VerticalAlignment="Center" Margin="0,0,6,0"/>
-            <TextBox x:Name="MaintVc2012Box" Grid.Row="2" Grid.Column="1" Margin="0,0,12,0" ToolTip="vcredist_x64.exe of VC++ 2012 Update 4 (11.0.61030): https://download.microsoft.com/download/1/6/B/16B06F60-3B20-4FF2-B699-5E9B7962F9AE/VSU_4/vcredist_x64.exe"/>
-            <TextBlock Grid.Row="2" Grid.Column="2" Text="VC++ 2013 x64 installer:" VerticalAlignment="Center" Margin="0,0,6,0"/>
-            <TextBox x:Name="MaintVc2013Box" Grid.Row="2" Grid.Column="3" ToolTip="vcredist_x64.exe of VC++ 2013 (12.0.40664): https://aka.ms/highdpimfc2013x64enu. VC++ 2015-2022 does NOT satisfy Exchange."/>
-          </Grid>
-          <WrapPanel Margin="0,8,0,0">
-            <Button x:Name="MaintPreflightButton" Content="Pre-flight check" Margin="0,0,8,6" ToolTip="Read-only: database copies and cluster nodes healthy, build, .NET, VC++, page file, power plan, KeepAliveTime, pending reboot, OS edition, NIC power saving."/>
-            <Button x:Name="MaintEnterButton" Content="Enter maintenance..." Margin="0,0,8,6"/>
-            <Button x:Name="MaintPrereqButton" Content="Install prerequisites..." Margin="0,0,8,6" ToolTip="Maintenance mode only: .NET 4.8.1, VC++ 2012 and 2013 x64 when older than Exchange needs. Microsoft-signed installers only."/>
-            <Button x:Name="MaintTuningButton" Content="OS tuning..." Margin="0,0,8,6" ToolTip="Maintenance mode only: High performance power plan, KeepAliveTime 1800000, page file (25 % of RAM only with 32 GB or more)."/>
-            <Button x:Name="MaintStatusButton" Content="Status / verify" Margin="0,0,8,6" ToolTip="Read-only: maintenance state, components, queues, services, DAG health, prerequisites and settings."/>
-            <Button x:Name="MaintExitButton" Content="Exit maintenance..." Margin="0,0,8,6"/>
-            <CheckBox x:Name="MaintRebalanceCheck" Content="Rebalance the DAG's databases after Exit" VerticalAlignment="Center" Margin="8,0,0,6"/>
-          </WrapPanel>
-        </StackPanel>
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+          <StackPanel Margin="8">
+            <TextBlock x:Name="MaintStateText" FontWeight="Bold" TextWrapping="Wrap" Margin="0,0,0,4"/>
+            <TextBlock TextWrapping="Wrap" Foreground="DimGray" Margin="0,0,0,8"
+                       Text="Patches the DAG member this tool runs on (not the tab 1 selection). The partner is only read and used as the Redirect-Message target. Run the steps in order; each one checks the current state first and can be run again after a reboot. Buttons ending in '...' ask first and follow Dry run. The tool never reboots on its own."/>
+            <GroupBox Header="1. Pre-flight check (read-only)" Padding="6" Margin="0,0,0,8">
+              <StackPanel>
+                <TextBlock TextWrapping="Wrap" Text="All database copies Healthy or Mounted with empty queues, all cluster nodes Up. Also reports the build, .NET, VC++, page file, power plan, KeepAliveTime, NIC power saving, pending reboot and OS edition."/>
+                <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                  <TextBlock Text="Partner:" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                  <TextBox x:Name="MaintPartnerBox" Width="220" ToolTip="Empty = the other member of this server's DAG. Only read and used as the Redirect-Message target."/>
+                  <TextBlock Text="DAG:" VerticalAlignment="Center" Margin="12,0,6,0"/>
+                  <TextBox x:Name="MaintDagBox" Width="160" ToolTip="Empty = this server's DAG (Get-MailboxServer)."/>
+                  <TextBlock Text="(empty = discovered)" Foreground="DimGray" VerticalAlignment="Center" Margin="8,0,12,0"/>
+                  <Button x:Name="MaintPreflightButton" Content="Run pre-flight check"/>
+                </StackPanel>
+              </StackPanel>
+            </GroupBox>
+            <GroupBox Header="2. Enter maintenance mode" Padding="6" Margin="0,0,0,8">
+              <DockPanel>
+                <Button x:Name="MaintEnterButton" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="12,0,0,0" Content="Enter maintenance..."/>
+                <TextBlock TextWrapping="Wrap" VerticalAlignment="Center" Text="Drains HubTransport and redirects queued mail to the partner, saves the activation policy (logs\Maintenance_&lt;server&gt;.json), pauses the cluster node, moves the active databases away and blocks activation, then sets ServerWideOffline Inactive. Refused when the DAG is not healthy."/>
+              </DockPanel>
+            </GroupBox>
+            <GroupBox Header="3. Install prerequisites (maintenance mode only)" Padding="6" Margin="0,0,0,8">
+              <StackPanel>
+                <TextBlock TextWrapping="Wrap" Text="Each one is installed only when the installed version is older. Microsoft-signed installers only; nothing is downloaded. VC++ 2015-2022 does NOT satisfy Exchange, and Windows Update never updates VC++ 2012/2013."/>
+                <Grid Margin="0,6,0,0">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <Grid.RowDefinitions><RowDefinition/><RowDefinition/><RowDefinition/></Grid.RowDefinitions>
+                  <TextBlock Text=".NET Framework 4.8.1:" VerticalAlignment="Center" Margin="0,0,6,4"/>
+                  <TextBox x:Name="MaintDotNetBox" Grid.Column="1" Margin="0,0,4,4" ToolTip="ndp481-x86-x64-allos-enu.exe (offline) or NDP481-Web.exe."/>
+                  <Button x:Name="MaintDotNetBrowse" Width="80" Grid.Column="2" Content="Browse..." Margin="0,0,0,4"/>
+                  <TextBlock Grid.Row="1" Text="VC++ 2012 x64 (11.0.61030):" VerticalAlignment="Center" Margin="0,0,6,4"/>
+                  <TextBox x:Name="MaintVc2012Box" Grid.Row="1" Grid.Column="1" Margin="0,0,4,4" ToolTip="vcredist_x64.exe of VC++ 2012 Update 4: https://download.microsoft.com/download/1/6/B/16B06F60-3B20-4FF2-B699-5E9B7962F9AE/VSU_4/vcredist_x64.exe"/>
+                  <Button x:Name="MaintVc2012Browse" Width="80" Grid.Row="1" Grid.Column="2" Content="Browse..." Margin="0,0,0,4"/>
+                  <TextBlock Grid.Row="2" Text="VC++ 2013 x64 (12.0.40664):" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                  <TextBox x:Name="MaintVc2013Box" Grid.Row="2" Grid.Column="1" Margin="0,0,4,4" ToolTip="vcredist_x64.exe of VC++ 2013: https://aka.ms/highdpimfc2013x64enu"/>
+                  <Button x:Name="MaintVc2013Browse" Width="80" Grid.Row="2" Grid.Column="2" Content="Browse..." Margin="0,0,0,4"/>
+                </Grid>
+                <Button x:Name="MaintPrereqButton" Content="Install prerequisites..." HorizontalAlignment="Right" Margin="0,6,0,0"/>
+              </StackPanel>
+            </GroupBox>
+            <GroupBox Header="4. OS tuning (maintenance mode only)" Padding="6" Margin="0,0,0,8">
+              <DockPanel>
+                <Button x:Name="MaintTuningButton" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="12,0,0,0" Content="Apply OS tuning..."/>
+                <StackPanel>
+                  <TextBlock TextWrapping="Wrap" Text="High performance power plan, TCP KeepAliveTime 30 minutes and the page file: fixed 25 % of RAM with 32 GB or more; below 32 GB system-managed (25 % froze an 8 GB VM), or the fixed size you enter."/>
+                  <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                    <TextBlock Text="Fixed page file below 32 GB RAM (MB):" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                    <TextBox x:Name="MaintPageFileBox" Width="80" ToolTip="Empty = system-managed. Ignored with 32 GB RAM or more."/>
+                  </StackPanel>
+                </StackPanel>
+              </DockPanel>
+            </GroupBox>
+            <GroupBox Header="5. Reboot, Windows Update, reboot (you)" Padding="6" Margin="0,0,0,8">
+              <TextBlock TextWrapping="Wrap" Foreground="DimGray" Text="Steps 3 and 4 ask about a pending reboot. After the reboot run Windows Update (the .NET 4.8.1 cumulative update only appears now) and reboot again. The first boot after a .NET upgrade takes 10-30 minutes. The server stays in maintenance mode."/>
+            </GroupBox>
+            <GroupBox Header="6. Verify and exit maintenance mode" Padding="6" Margin="0,0,0,8">
+              <DockPanel>
+                <Button x:Name="MaintExitButton" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="12,0,0,0" Content="Exit maintenance..."/>
+                <Button x:Name="MaintStatusButton" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="12,0,0,0" Content="Status / verify" ToolTip="Read-only: maintenance state, components, queues, services, DAG health and settings."/>
+                <StackPanel>
+                  <TextBlock TextWrapping="Wrap" Text="Exit starts stopped Exchange services (asks), sets ServerWideOffline Active, resumes the node, restores the saved activation policy, turns transport back on and waits until the copies are healthy."/>
+                  <CheckBox x:Name="MaintRebalanceCheck" Content="Rebalance the DAG's databases by activation preference afterwards" Margin="0,6,0,0"/>
+                </StackPanel>
+              </DockPanel>
+            </GroupBox>
+          </StackPanel>
+        </ScrollViewer>
       </TabItem>
     </TabControl>
 
@@ -7396,7 +7459,7 @@ function New-MainWindow {
 $script:ActionButtons = 'ReloadServersButton', 'RefreshButton', 'BrowseButton', 'ValidateButton', 'LoadAcmeButton', 'UseInstalledButton', 'RefreshInstalledButton', 'ImportButton', 'EnableButton', 'ConnectorPreviewButton', 'ConnectorUpdateButton', 'VerifyButton', 'LoadOldButton', 'RemoveButton',
 'AuthRenewButton', 'CsrCreateButton', 'CsrCompleteButton', 'RollbackButton', 'EdgePackageButton', 'HaproxyPackageButton', 'AuthUploadButton', 'HybridAppCheckButton', 'HybridAppSetupButton', 'ReportRunButton', 'ReportTaskButton', 'UpdateCheckButton', 'UrlCheckButton', 'UrlFixButton', 'SecurityCheckButton', 'TlsFixButton', 'OwaCveFixButton', 'OwaCveRevertButton', 'HealthCheckerButton', 'AsaCheckButton', 'AsaRollButton', 'MailSecCheckButton', 'DanePublishButton', 'DaneCleanupButton', 'MtaStsCreateButton', 'GraphCheckButton', 'GraphEnableButton', 'FreeBusyButton', 'CloudFindButton', 'CloudLinkButton', 'CloudSyncButton', 'CloudVerifyButton', 'ExoCheckButton', 'ExoUpdateButton', 'LeTaskCreateButton', 'LeTaskTestButton', 'RestartButton',
 'LeInstallModuleButton', 'LeRecheckModuleButton', 'LeZeroSslEabButton', 'LeCfTestButton', 'LeFillCertButton', 'LeFillNamesButton', 'LePluginParamsButton', 'LeTestHttpButton', 'LeRequestButton', 'LeCheckDnsButton', 'LeContinueButton', 'LeCleanupButton',
-'MaintPreflightButton', 'MaintEnterButton', 'MaintPrereqButton', 'MaintTuningButton', 'MaintStatusButton', 'MaintExitButton',
+'MaintPreflightButton', 'MaintEnterButton', 'MaintPrereqButton', 'MaintTuningButton', 'MaintStatusButton', 'MaintExitButton', 'MaintDotNetBrowse', 'MaintVc2012Browse', 'MaintVc2013Browse',
 'DryRunCheck'   # locked too: actions read Dry run at every step, and Write-Log lets the window take clicks mid-action
 
 function Invoke-UiAction {
@@ -7475,6 +7538,7 @@ function Register-UiEvents {
     $ui.GraphEnableButton.Add_Click({ Invoke-UiAction 'Enable Graph API flow' { Invoke-GraphEnable } })
     $ui.FreeBusyButton.Add_Click({ Invoke-UiAction 'Free/busy test' { Invoke-FreeBusyTest } })
     $ts = Get-ToolSettings
+    $ui.MaintStateText.Text = "$(Get-MaintLocalServer)  |  run the pre-flight check or Status to read the DAG and maintenance state."
     $ui.ToolVersionText.Text = "This is ExchangeCertTool $($script:ToolVersion) ($($script:ToolPath)). Updates come from the GitHub releases of $($script:UpdateRepo)."
     $ui.UpdateAtStartCheck.IsChecked = [bool]$ts.CheckUpdates
     if (@($ts.ReportEndpoints).Count) { $ui.ReportEndpointsBox.Text = (@($ts.ReportEndpoints) -join ', ') }
@@ -7515,6 +7579,9 @@ function Register-UiEvents {
     $ui.MaintTuningButton.Add_Click({ Invoke-UiAction 'OS tuning' { Invoke-MaintStep -Step Tuning -Options (Get-MaintUiOptions) } })
     $ui.MaintStatusButton.Add_Click({ Invoke-UiAction 'Maintenance status' { Invoke-MaintStep -Step Status -Options (Get-MaintUiOptions) } })
     $ui.MaintExitButton.Add_Click({ Invoke-UiAction 'Exit maintenance' { Invoke-MaintStep -Step Exit -Options (Get-MaintUiOptions) } })
+    $ui.MaintDotNetBrowse.Add_Click({ Select-MaintInstaller $script:ui.MaintDotNetBox '.NET Framework 4.8.1 (ndp481*.exe)|ndp481*.exe|All files (*.exe)|*.exe' })
+    $ui.MaintVc2012Browse.Add_Click({ Select-MaintInstaller $script:ui.MaintVc2012Box 'VC++ redistributable (vcredist_x64.exe)|vcredist_x64.exe|All files (*.exe)|*.exe' })
+    $ui.MaintVc2013Browse.Add_Click({ Select-MaintInstaller $script:ui.MaintVc2013Box 'VC++ redistributable (vcredist_x64.exe)|vcredist_x64.exe|All files (*.exe)|*.exe' })
     $ui.LeInstallModuleButton.Add_Click({ Invoke-UiAction 'Install Posh-ACME' { Install-PoshAcme } })
     $ui.LeFillNamesButton.Add_Click({ Invoke-UiAction 'Fill names' { Set-LeNamesFromExchange } })
     $ui.LeFillCertButton.Add_Click({ Invoke-UiAction 'Fill from certificate' { [void](Set-LeNamesFromCurrentCert) } })
